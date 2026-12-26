@@ -20,6 +20,8 @@ theme = "Rain"
 # padding = 14.0
 # columns = 110       # the starting size. Rain remembers the size you give a
 # rows = 34           # window, until you change these
+# restore_tabs = true   # open the tabs from last time when Rain starts
+# confirm_close = true  # ask before closing something that is still running
 
 [input]
 # Where you type commands:
@@ -41,6 +43,7 @@ theme = "Rain"
 # cursor = "bar"              # bar, block or underline
 # cursor_blink = true
 # option_as_alt = true
+# secure_input = true         # hide passwords from other apps as you type them
 # scrollback_lines = 10000    # kept in each tab or split. The oldest go first
 # max_blocks = 500            # commands kept in each
 # copy_on_select = false
@@ -49,4 +52,5 @@ theme = "Rain"
 # EDITOR = "nvim"
 
 [keys]
-# "cmd-e" = "editor::Clear"
+# "ctrl-g" = "rain::SearchHistory"
+# "ctrl-space" = "none"       # leaves a key to the shell or the program

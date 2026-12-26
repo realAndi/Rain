@@ -3,11 +3,12 @@
 //! Rows are addressed from the top of the scrollback, so row 0 is the first
 //! line a command printed.
 
-use std::{collections::HashMap, sync::Arc, sync::Once};
+use std::{sync::Arc, sync::Once};
 
 use anyhow::Result;
 use libghostty_vt::{
     RenderState, Terminal,
+    alloc::Allocator,
     color::{Palette, Rgb},
     effect,
     fmt::{Format, Formatter},
@@ -24,8 +25,8 @@ use libghostty_vt::{
     terminal::{CursorStyle, ScrollViewport},
 };
 
-/// Most pixels one screen may store.
-const IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+/// The memory pictures may take up, in one screen and in a whole session.
+pub const IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 /// Name of the terminfo entry programs see.
 pub const TERMINFO_NAME: &str = "xterm-ghostty";
 
@@ -229,8 +230,6 @@ pub struct Cursor {
     pub shape: CursorStyle,
     pub blinking: bool,
     pub wide: bool,
-    /// The program turned echo off, as for a password.
-    pub password: bool,
 }
 
 /// Decoded pixels in BGRA order, ready for the GPU.
@@ -243,9 +242,10 @@ pub struct Pixels {
 
 #[derive(Debug, Clone)]
 pub struct PlacedImage {
-    /// Changes whenever the pixels do.
+    /// Changes whenever the pixels do. [`Screen::pixels`] reads them.
     pub key: (u32, u64),
-    pub pixels: Arc<Pixels>,
+    /// Width and height of the whole image.
+    pub size: [u32; 2],
     /// Position in device pixels from the top left of the first viewed row.
     pub x: i32,
     pub y: i32,
@@ -288,7 +288,6 @@ struct Live {
     image_iter: ImageIterator<'static>,
     /// Rows of the current viewport, kept while Ghostty reports them clean.
     cache: Vec<Arc<Row>>,
-    images: HashMap<(u32, u64), Arc<Pixels>>,
 }
 
 enum State {
@@ -306,6 +305,9 @@ pub struct Screen {
     used_rows: Option<usize>,
     version: u64,
     dropped: usize,
+    /// What pictures take up, as of a state of the engine's image storage.
+    images: (u64, u64),
+    image_limit: u64,
 }
 
 /// Cells in one of the engine's pages, which it drops as a whole. Measured
@@ -338,10 +340,11 @@ impl Live {
         size: Size,
         colors: &Colors,
         scrollback_lines: usize,
+        image_limit: u64,
     ) -> Result<Self> {
         limit(&mut terminal, scrollback_lines, size.cols)?;
         terminal.set_terminfo_name(Some(TERMINFO_NAME.as_bytes()))?;
-        terminal.set_kitty_image_storage_limit(Some(IMAGE_BYTES))?;
+        terminal.set_kitty_image_storage_limit(Some(image_limit))?;
         terminal.set_kitty_apc_max_bytes(Some(128 * 1024 * 1024))?;
         // `kitten icat` and yazi send local images as files.
         terminal.allow_kitty_image_from_file(true)?;
@@ -372,7 +375,6 @@ impl Live {
             cell_iter: CellIterator::new()?,
             image_iter: ImageIterator::new()?,
             cache: Vec::new(),
-            images: HashMap::new(),
         };
         // Scrolling by pixels can show part of a row at both ends, which is one
         // or two more than the terminal has.
@@ -470,31 +472,19 @@ impl Live {
             shape: cursor.visual_style,
             blinking: cursor.blinking,
             wide: at.at_wide_tail,
-            password: cursor.password_input,
         });
 
         let mut images = Vec::new();
-        let mut live = Vec::new();
         let mut placements = self.image_iter.update(&snapshot)?;
         while let Some(placement) = placements.next() {
             let key = (placement.image_id()?, placement.image_generation()?);
-            let pixels = match self.images.get(&key) {
-                Some(pixels) => pixels.clone(),
-                None => {
-                    let graphics = self.terminal.kitty_graphics()?;
-                    let Some(pixels) = graphics.image(key.0).and_then(|image| read_pixels(&image)) else {
-                        continue;
-                    };
-                    let pixels = Arc::new(pixels);
-                    self.images.insert(key, pixels.clone());
-                    pixels
-                }
-            };
-            live.push(key);
+            let graphics = self.terminal.kitty_graphics()?;
+            let Some(image) = graphics.image(key.0) else { continue };
+            let whole = [image.width()?, image.height()?];
             let cell = (size.cell_width as i32, size.cell_height as i32);
             images.push(PlacedImage {
                 key,
-                pixels,
+                size: whole,
                 x: placement.viewport_col()? * cell.0 + placement.cell_offset_x()? as i32,
                 y: (placement.viewport_row()? - skip as i32) * cell.1 + placement.cell_offset_y()? as i32,
                 width: placement.pixel_width()?,
@@ -509,9 +499,6 @@ impl Live {
                 z: placement.z()?,
             });
         }
-        // Keep pixels only for images on screen. Others are read again when
-        // they scroll back into view.
-        self.images.retain(|key, _| live.contains(key));
         images.sort_by_key(|image| image.z);
         Ok(View { first, rows, cursor, images })
     }
@@ -520,10 +507,11 @@ impl Live {
 impl Screen {
     pub fn new(size: Size, colors: &Colors, scrollback_lines: usize) -> Result<Self> {
         install_png_decoder();
-        let mut terminal = Terminal::new(size.cols, size.rows)?;
+        // Rust's allocator, because the app has one that suits pictures.
+        let mut terminal = Terminal::new_in(&Allocator::GLOBAL, size.cols, size.rows)?;
         terminal.resize(size.cols, size.rows, size.cell_width, size.cell_height)?;
         terminal.set_mode(Mode::GRAPHEME_CLUSTER, true)?;
-        let mut live = Live::new(terminal, size, colors, scrollback_lines)?;
+        let mut live = Live::new(terminal, size, colors, scrollback_lines, IMAGE_BYTES)?;
         // The default cursor only takes effect with a reset.
         live.terminal.vt_write(b"\x1b[0 q");
         Ok(Self {
@@ -534,6 +522,8 @@ impl Screen {
             used_rows: None,
             version: 0,
             dropped: 0,
+            images: (0, 0),
+            image_limit: IMAGE_BYTES,
         })
     }
 
@@ -542,9 +532,14 @@ impl Screen {
     pub fn sleep(&mut self) {
         // Measure first; nothing can be measured asleep.
         self.content_rows(false);
+        let pictures = self.image_bytes() > 0;
         let State::Awake(live) = &mut self.state else { return };
-        match live.terminal.encode_snapshot_alloc(None) {
-            Ok(Some(snapshot)) => self.state = State::Asleep(lz4_flex::compress_prepend_size(&snapshot)),
+        match live.terminal.encode_snapshot_alloc(Some(&Allocator::GLOBAL)) {
+            Ok(Some(snapshot)) => {
+                let packed = lz4_flex::compress_prepend_size(&snapshot);
+                self.images = (0, if pictures { packed.len() as u64 } else { 0 });
+                self.state = State::Asleep(packed);
+            }
             Ok(None) => {}
             Err(error) => log::warn!("could not pack a screen away: {error}"),
         }
@@ -555,7 +550,8 @@ impl Screen {
     }
 
     fn wake(&self, packed: &[u8]) -> Result<Live> {
-        Live::new(unpack(packed)?, self.size, &self.colors, self.scrollback_lines)
+        let terminal = unpack(packed, self.image_limit)?;
+        Live::new(terminal, self.size, &self.colors, self.scrollback_lines, self.image_limit)
     }
 
     fn live(&mut self) -> &mut Live {
@@ -563,7 +559,7 @@ impl Screen {
             let live = self.wake(packed).or_else(|error| {
                 log::error!("a block's output was lost: {error:#}");
                 let terminal = Terminal::new(self.size.cols, self.size.rows)?;
-                Live::new(terminal, self.size, &self.colors, self.scrollback_lines)
+                Live::new(terminal, self.size, &self.colors, self.scrollback_lines, self.image_limit)
             });
             self.state = State::Awake(Box::new(live.expect("an empty terminal can be made")));
         }
@@ -767,6 +763,38 @@ impl Screen {
         self.live().terminal.kitty_graphics().ok()?.tick_animation(now_ms).ok()?
     }
 
+    /// Reads an image that is on the screen, unless it is still being sent.
+    pub fn pixels(&mut self, image: &PlacedImage) -> Option<Pixels> {
+        read_pixels(&self.live().terminal.kitty_graphics().ok()?.image(image.key.0)?)
+    }
+
+    /// The memory pictures take up here. Those of a sleeping screen are packed.
+    pub fn image_bytes(&mut self) -> u64 {
+        let State::Awake(live) = &self.state else { return self.images.1 };
+        // Adding it up takes a look at every page, so only do it after a change.
+        let changed = live.terminal.kitty_graphics().and_then(|graphics| graphics.generation()).unwrap_or(0);
+        if self.images.0 != changed {
+            let bytes = live.terminal.memory_usage();
+            let bytes = bytes.map_or(0, |usage| usage.primary.image_bytes + usage.alternate.image_bytes);
+            self.images = (changed, bytes);
+        }
+        self.images.1
+    }
+
+    /// Forgets the pictures of a finished screen. The rows they were on stay,
+    /// so nothing moves.
+    pub fn drop_images(&mut self) {
+        let (rows, asleep) = (self.content_rows(false), self.is_asleep());
+        self.image_limit = 0;
+        if let Err(error) = self.live().terminal.set_kitty_image_storage_limit(Some(0)) {
+            log::error!("could not drop pictures: {error}");
+        }
+        self.used_rows = Some(rows);
+        if asleep {
+            self.sleep();
+        }
+    }
+
     /// Plain text between two positions, both included.
     pub fn text(&mut self, from: Position, to: Position) -> Result<String> {
         let (from, to) = (from.min(to), from.max(to));
@@ -778,9 +806,13 @@ impl Screen {
         format_text(terminal, Some(Selection::new(terminal, start, end, false)))
     }
 
-    /// Everything on the screen and in its scrollback as plain text.
-    pub fn all_text(&mut self) -> Result<String> {
-        format_text(&self.live().terminal, None)
+    /// Everything on the screen and in its scrollback as plain text. A sleeping
+    /// screen stays asleep.
+    pub fn all_text(&self) -> Result<String> {
+        match &self.state {
+            State::Awake(live) => format_text(&live.terminal, None),
+            State::Asleep(packed) => format_text(&unpack(packed, 0)?, None),
+        }
     }
 
     /// Changes whenever text may have moved, so positions can be checked for
@@ -797,7 +829,7 @@ impl Screen {
         }
         match &mut self.state {
             State::Awake(live) => find(&mut live.terminal, needle),
-            State::Asleep(packed) => find(&mut unpack(packed)?, needle),
+            State::Asleep(packed) => find(&mut unpack(packed, 0)?, needle),
         }
     }
 
@@ -841,10 +873,10 @@ impl Screen {
     }
 }
 
-fn unpack(packed: &[u8]) -> Result<Terminal<'static>> {
+fn unpack(packed: &[u8], image_limit: u64) -> Result<Terminal<'static>> {
     let snapshot = lz4_flex::decompress_size_prepended(packed)?;
-    let mut decoder = Decoder::new_buf(&snapshot)?;
-    decoder.set_kitty_image_storage_limit(Some(IMAGE_BYTES))?;
+    let mut decoder = Decoder::new_buf_in(&Allocator::GLOBAL, &snapshot)?;
+    decoder.set_kitty_image_storage_limit(Some(image_limit))?;
     Ok(decoder.decode()?)
 }
 
@@ -1087,6 +1119,35 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// The image that is on the first row.
+    fn first_pixels(screen: &mut Screen) -> Vec<u8> {
+        let image = screen.view(0, 6).unwrap().images.remove(0);
+        screen.pixels(&image).unwrap().bgra
+    }
+
+    #[test]
+    fn pictures_can_be_dropped_without_moving_anything() {
+        let metrics = Metrics { cols: 20, rows: 6, cell_width: 10, cell_height: 20 };
+        let red = image::RgbaImage::from_pixel(30, 70, image::Rgba([255, 0, 0, 255]));
+        for asleep in [false, true] {
+            let mut screen = screen("above\r\n");
+            assert_eq!(screen.image_bytes(), 0);
+            screen.write(&to_kitty(red.clone(), None, metrics));
+            assert_eq!(screen.image_bytes(), 30 * 70 * 4);
+            let rows = screen.content_rows(false);
+            if asleep {
+                screen.sleep();
+                assert!((1..30 * 70 * 4).contains(&screen.image_bytes()), "packed");
+            }
+            screen.drop_images();
+            assert_eq!(screen.is_asleep(), asleep);
+            assert_eq!((screen.image_bytes(), screen.content_rows(false)), (0, rows));
+            let view = screen.view(0, 6).unwrap();
+            assert!(view.images.is_empty());
+            assert_eq!(plain(&view)[0], "above");
+        }
+    }
+
     #[test]
     fn counts_only_rows_with_content() {
         assert_eq!(screen("").content_rows(false), 0);
@@ -1160,7 +1221,8 @@ pub(crate) mod tests {
         assert_eq!(view.images.len(), 1);
         let image = &view.images[0];
         assert_eq!((image.x, image.y, image.width, image.height), (0, 20, 30, 50));
-        assert_eq!(image.pixels.bgra[..4], [0, 0, 255, 255]);
+        assert_eq!(image.size, [30, 50]);
+        assert_eq!(first_pixels(&mut screen)[..4], [0, 0, 255, 255]);
         // Seen from the second row, the image starts at the top.
         assert_eq!(screen.view(1, 5).unwrap().images[0].y, 0);
     }
@@ -1172,7 +1234,7 @@ pub(crate) mod tests {
             "\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2;/wAA\x1b\\\x1b_Ga=f,f=24,s=1,v=1,i=1,z=100,q=2;AAD/\x1b\\\
              \x1b_Ga=a,i=1,r=1,z=100,q=2\x1b\\\x1b_Ga=a,i=1,s=3,v=1,q=2\x1b\\",
         );
-        let color = |screen: &mut Screen| screen.view(0, 1).unwrap().images[0].pixels.bgra[..3].to_vec();
+        let color = |screen: &mut Screen| first_pixels(screen)[..3].to_vec();
         let due = screen.tick_images(1000).expect("an animation is playing");
         assert_eq!(color(&mut screen), [0, 0, 255]);
         assert!(due > 1000 && due <= 1100, "{due}");
@@ -1189,7 +1251,7 @@ pub(crate) mod tests {
         use base64::Engine;
         let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
         let mut screen = screen(&format!("\x1b_Ga=T,f=100,q=2;{data}\x1b\\"));
-        assert_eq!(screen.view(0, 1).unwrap().images[0].pixels.bgra[..4], [3, 2, 1, 255]);
+        assert_eq!(first_pixels(&mut screen)[..4], [3, 2, 1, 255]);
     }
 
     #[test]
@@ -1311,17 +1373,20 @@ pub(crate) mod tests {
         let red = image::RgbaImage::from_pixel(30, 40, image::Rgba([255, 0, 0, 255]));
         screen.write(&to_kitty(red, None, metrics));
         let rows = screen.content_rows(false);
+        let red_pixels = [0, 0, 255, 255].repeat(30 * 40);
         let (top, bottom) = (screen.view(3, 4).unwrap().rows, screen.view(rows - 3, 3).unwrap());
         let text = screen.all_text().unwrap();
 
         screen.sleep();
         assert!(screen.is_asleep());
         assert_eq!(screen.content_rows(false), rows, "the height is known without waking");
+        assert_eq!(screen.all_text().unwrap(), text, "and so is the text");
         assert!(screen.is_asleep());
         assert_eq!(screen.view(3, 4).unwrap().rows, top);
         let again = screen.view(rows - 3, 3).unwrap();
         assert_eq!(again.rows, bottom.rows);
-        assert_eq!(again.images[0].pixels.bgra, bottom.images[0].pixels.bgra);
+        assert_eq!(again.images[0].size, bottom.images[0].size);
+        assert_eq!(screen.pixels(&again.images[0]).unwrap().bgra, red_pixels);
         assert_eq!(screen.all_text().unwrap(), text);
 
         // Colours and size may change in the meantime.

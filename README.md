@@ -1,3 +1,5 @@
+<img src="assets/icon/Rain.png" width="128" alt="Rain's icon: an amber drop with a prompt in it">
+
 # Rain
 
 A terminal for macOS built on [Ghostty](https://ghostty.org)'s engine, with the
@@ -6,6 +8,14 @@ real text editor for typing, and suggestions that know what you do.
 
 It is written in Rust. Ghostty's `libghostty-vt` does the terminal emulation and
 [GPUI](https://gpui.rs), the toolkit behind Zed, draws on the GPU.
+
+## Install it
+
+Download the app from [Releases](https://github.com/realAndi/Rain/releases), unzip
+it and move it to your Applications folder. It needs a Mac with Apple silicon.
+
+The app is signed but not notarised by Apple yet, so macOS stops it the first
+time. Open System Settings, go to Privacy & Security, and choose Open Anyway.
 
 ## Build it
 
@@ -47,6 +57,7 @@ Settings, under Privacy & Security. Programs you run in Rain get it too.
 | `⌘,` | Open the settings |
 | `⌘⌥-` `⌘⌥=` | Make the window more or less transparent |
 | `⌘↑` `⌘↓` | Select a block. `⌘C` copies its output |
+| `⌘A` | Select what you typed. With nothing typed, all commands and their output |
 | `⌘K` | Clear |
 | `⌘`-click | Open a link |
 
@@ -64,19 +75,43 @@ only knows the first, so Rain translates the other two.
 **Standard mode** is an ordinary terminal with your shell's own prompt instead of
 blocks and the input bar. Suggestions, predictions and the completion menu work
 there too, in zsh and bash. When Rain has nothing to complete, the shell gets the
-Tab. Other keys, such as `↑` and `⌃R`, are the shell's own. To switch, use "Type
+Tab. Other keys, such as `↑` and `⌃R`, are the shell's own. `[keys]` in the settings
+file changes Rain's keys here too, and `"none"` leaves one to the shell. To switch, use "Type
 commands in" under Typing in the settings. Open tabs follow at their next prompt.
 
 **Memory** stays small because each tab or split keeps its last 10,000 lines.
 "Lines kept" under Terminal in the settings changes that. Long output is cut off
-at the top while it runs, and older commands go as a whole.
+at the top while it runs, and older commands go as a whole. Pictures get up to
+256 MB in each tab or split. After that, the oldest ones make room and leave
+their rows blank.
 
 The input bar can be a floating bubble or a plain strip under a line.
 
+**Files** you drop on a pane have their paths typed there, quoted for the shell.
+That works in the input bar, at your shell's own prompt and in programs.
+
+**Closing** something that is still running asks first, however you do it: a
+pane, a tab, a window, or quitting Rain. A shell at its prompt just closes.
+
+**Passwords** are safe from other apps as you type them: while a program in front
+asks for one, Rain shows a lock and turns on macOS's secure keyboard entry. That
+also stops text expanders and other apps' shortcuts for that moment. "Protect
+passwords" under Terminal in the settings turns it off.
+
+**The bell** marks a program's tab when you aren't looking at it. If Rain isn't in
+front, its icon in the Dock jumps once too. Going to the tab takes the mark away.
+
 **Windows** open with the size and place of the last one you moved or resized.
 
+**Starting again** brings back the windows that were open when you quit, with
+their tabs, splits and directories. The shells are new: no output comes back, and
+no command runs again. Started from a shell, as with `cargo run`, Rain opens only
+that shell's directory and keeps the rest for the next ordinary start. "Reopen
+tabs" and "Ask before closing" in the settings turn these two off.
+
 **Tabs** are in a row below the title and share it equally. With only one, the
-row is hidden. Their movement follows "Reduce motion" in macOS's settings.
+row is hidden. Drag one to move it. Their movement follows "Reduce motion" in
+macOS's settings.
 
 **Searching** covers every block in the pane, or only the selected one. It starts
 at the newest match and keeps up with commands that are still printing.

@@ -24,7 +24,7 @@ use crate::{
     keys::{KeyInput, Keyboard, MouseInput},
     output::{self, Output},
     scan::{Event, Scanner},
-    screen::{Colors, Position, Request, Screen, Size},
+    screen::{Colors, IMAGE_BYTES, Position, Request, Screen, Size},
     shell::{self, Line, Mark, Names, Shell},
     sixel,
 };
@@ -136,6 +136,17 @@ struct Pty {
     shell: Option<u32>,
     master: Box<dyn MasterPty + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+}
+
+impl Pty {
+    /// How the terminal treats what is typed: the flags in `c_lflag`.
+    fn modes(&self) -> Option<libc::tcflag_t> {
+        let terminal = self.master.as_raw_fd()?;
+        let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: the file stays open as long as `master`, and a result of 0
+        // means that all of `modes` was written.
+        unsafe { (libc::tcgetattr(terminal, modes.as_mut_ptr()) == 0).then(|| modes.assume_init().c_lflag) }
+    }
 }
 
 pub struct Session {
@@ -350,15 +361,36 @@ impl Session {
         self.running().filter(|block| !block.is_startup()).map(|block| block.command.as_str())
     }
 
+    /// Whether closing the session would stop something that is running.
+    pub fn is_busy(&self) -> bool {
+        // Startup files can start a program too, and then never get further.
+        if self.shell == Shell::Other || self.is_starting() {
+            return self.shell_is_in_front() == Some(false);
+        }
+        self.current_command().is_some()
+    }
+
+    /// Whether a program reads a line without showing it, as for a password.
+    pub fn wants_password(&self) -> bool {
+        // The shell's own line editor hides keys too, but takes them one by one.
+        let modes = self.pty.as_ref().and_then(Pty::modes);
+        modes.is_some_and(|modes| modes & (libc::ECHO | libc::ICANON) == libc::ICANON)
+    }
+
     /// Whether the shell itself reads the keyboard, rather than a program.
     fn shell_listens(&self) -> bool {
         if self.shell != Shell::Other {
             return self.ready;
         }
-        self.pty.as_ref().is_some_and(|pty| {
-            let foreground = pty.master.process_group_leader().and_then(|id| u32::try_from(id).ok());
-            pty.shell.is_some() && foreground == pty.shell
-        })
+        self.shell_is_in_front() == Some(true)
+    }
+
+    /// Whether the terminal belongs to the shell at the moment, and not to a
+    /// program it started. `None` once the shell is gone.
+    fn shell_is_in_front(&self) -> Option<bool> {
+        let pty = self.pty.as_ref()?;
+        let front = u32::try_from(pty.master.process_group_leader()?).ok()?;
+        Some(front == pty.shell?)
     }
 
     /// The running command, if any.
@@ -717,6 +749,20 @@ impl Session {
             keep += 1;
         }
         self.blocks.drain(..self.blocks.len() - keep);
+        self.trim_images(IMAGE_BYTES);
+    }
+
+    /// Drops the pictures of older blocks once the newer ones take up all the
+    /// memory there is for them. The engine does the same within a block.
+    fn trim_images(&mut self, limit: u64) {
+        let mut bytes = 0;
+        for block in self.blocks.iter_mut().rev() {
+            let own = block.screen.image_bytes();
+            bytes += own;
+            if own > 0 && bytes > limit && !block.is_running() {
+                block.screen.drop_images();
+            }
+        }
     }
 
     fn metrics(&self) -> Metrics {
@@ -916,7 +962,7 @@ impl Session {
     /// Shows a line the shell refused to run, with the error it printed.
     fn reject(&mut self, command: String, exit: i32) -> Result<()> {
         let output = match std::mem::replace(&mut self.target, Target::Prompt) {
-            Target::Accepted(mut screen) => screen.all_text()?,
+            Target::Accepted(screen) => screen.all_text()?,
             // bash doesn't say when it accepted the line, so skip the echo.
             _ => {
                 let text = self.prompt.all_text()?;
@@ -1043,12 +1089,21 @@ mod tests {
             ran.unwrap()
         }
 
+        fn start_in(cwd: &Path, shell: &str) -> Self {
+            Self::open_in(cwd, tempfile::tempdir().unwrap(), shell, "", false)
+        }
+
         fn open(home: tempfile::TempDir, shell: &str, rc: &str, standard: bool) -> Self {
+            let cwd = home.path().to_owned();
+            Self::open_in(&cwd, home, shell, rc, standard)
+        }
+
+        fn open_in(cwd: &Path, home: tempfile::TempDir, shell: &str, rc: &str, standard: bool) -> Self {
             std::fs::write(home.path().join(".zshrc"), rc).unwrap();
             std::fs::write(home.path().join(".bash_profile"), rc).unwrap();
             let options = Options {
                 shell: shell.into(),
-                cwd: home.path().into(),
+                cwd: cwd.into(),
                 size: SIZE,
                 colors: colors(),
                 scrollback_lines: 10_000,
@@ -1387,7 +1442,7 @@ mod tests {
 
     #[test]
     fn startup_output_is_kept() {
-        let mut h = Harness::start("/bin/zsh", "echo welcome\n");
+        let h = Harness::start("/bin/zsh", "echo welcome\n");
         assert_eq!(h.session.blocks.len(), 1);
         assert!(h.session.blocks[0].is_startup());
         assert_eq!(h.session.blocks[0].screen.all_text().unwrap(), "welcome");
@@ -1427,7 +1482,7 @@ mod tests {
         h.wait("the command to start", |h| h.session.running().is_some());
         h.session.text("echo first\recho second\rrest");
         h.wait("the rest", |h| h.updates.contains(&Update::Typed("rest".into())));
-        let mut ran: Vec<_> = h.session.blocks.iter_mut().rev().take(2).collect();
+        let ran: Vec<_> = h.session.blocks.iter().rev().take(2).collect();
         assert_eq!(ran[1].command, "echo first");
         assert_eq!(ran[0].command, "echo second");
         assert_eq!(ran[0].screen.all_text().unwrap(), "second");
@@ -1462,6 +1517,95 @@ mod tests {
         h.session.text("yes\r");
         h.wait("the prompt", |h| h.session.ready);
         assert_eq!(h.session.blocks[0].screen.all_text().unwrap(), "Update? yes\nyes!");
+    }
+
+    /// Waits for something no output tells about.
+    fn poll(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(5), "gave up waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn knows_when_closing_would_stop_something() {
+        for standard in [false, true] {
+            for shell in ["/bin/zsh", "/bin/bash"] {
+                let home = tempfile::tempdir().unwrap();
+                let mut h = Harness::open(home, shell, "", standard);
+                h.wait("the first prompt", |h| h.session.ready);
+                assert!(!h.session.is_busy(), "{shell} waits at its prompt");
+                if standard {
+                    h.session.text("cat\r")
+                } else {
+                    h.session.submit("cat")
+                }
+                h.wait("cat to start", |h| h.session.current_command().is_some());
+                assert!(h.session.is_busy());
+                std::thread::sleep(Duration::from_millis(100));
+                h.session.text("\x04");
+                h.wait("cat to end", |h| h.session.ready);
+                assert!(!h.session.is_busy());
+            }
+        }
+    }
+
+    #[test]
+    fn linked_directories_keep_their_name() {
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink("/usr/bin", &link).unwrap();
+            let mut h = Harness::start_in(&link, shell);
+            h.wait("the first prompt", |h| h.session.ready);
+            assert_eq!(h.session.cwd(), link, "{shell}");
+        }
+    }
+
+    #[test]
+    fn knows_what_runs_in_shells_without_integration() {
+        let mut h = Harness::launch(tempfile::tempdir().unwrap(), "/bin/ksh", "");
+        assert_eq!(h.session.shell(), Shell::Other);
+        h.wait("the first prompt", |h| h.session.blocks[0].screen.cursor_col() > 0);
+        poll("the shell to listen", || !h.session.is_busy());
+        // With its path, because ksh has a `sleep` of its own.
+        h.session.text("/bin/sleep 30\r");
+        poll("sleep to start", || h.session.is_busy());
+        h.session.text("\x03");
+        poll("sleep to stop", || !h.session.is_busy());
+    }
+
+    #[test]
+    fn programs_in_startup_files_count_as_running() {
+        let mut h = Harness::launch(tempfile::tempdir().unwrap(), "/bin/zsh", "sleep 30\necho done\n");
+        poll("sleep to start", || h.session.is_busy());
+        h.session.text("\x03");
+        h.wait("the first prompt", |h| h.session.ready);
+        assert!(!h.session.is_busy());
+    }
+
+    #[test]
+    fn notices_when_a_password_is_asked_for() {
+        for standard in [false, true] {
+            for shell in ["/bin/zsh", "/bin/bash"] {
+                let home = tempfile::tempdir().unwrap();
+                let mut h = Harness::open(home, shell, "", standard);
+                h.wait("the first prompt", |h| h.session.ready);
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(!h.session.wants_password(), "{shell} edits its own line");
+                let command = "read -rs answer; cat";
+                if standard {
+                    h.session.text(&format!("{command}\r"))
+                } else {
+                    h.session.submit(command)
+                }
+                poll("the question", || h.session.wants_password());
+                h.session.text("secret\r");
+                poll("cat, which shows what is typed", || !h.session.wants_password());
+                h.session.text("\x04");
+            }
+        }
     }
 
     #[test]
@@ -1521,8 +1665,30 @@ mod tests {
             let view = block.screen.view(0, 24).unwrap();
             assert_eq!(view.images.len(), 1, "{command}");
             assert_eq!((view.images[0].width, view.images[0].height), (30, 40), "{command}");
-            assert_eq!(view.images[0].pixels.bgra[..4], [0, 0, 255, 255], "{command}");
+            let pixels = block.screen.pixels(&view.images[0]).unwrap();
+            assert_eq!(pixels.bgra[..4], [0, 0, 255, 255], "{command}");
         }
+    }
+
+    #[test]
+    fn old_pictures_make_room_for_new_ones() {
+        let mut h = Harness::start("/bin/zsh", "");
+        // 80 bytes of pixels each.
+        let show = "printf '\\ePq\"1;1;5;4#1;2;100;0;0!5N\\e\\\\\\n'";
+        for command in [show, "echo text", show, show] {
+            h.run(command);
+        }
+        let pictures = |h: &mut Harness| -> Vec<u64> {
+            h.session.blocks.iter_mut().map(|block| block.screen.image_bytes()).collect()
+        };
+        let one = pictures(&mut h)[0];
+        assert!(one > 0);
+        assert_eq!(pictures(&mut h), [one, 0, one, one]);
+        h.session.trim_images(one * 2);
+        assert_eq!(pictures(&mut h), [0, 0, one, one]);
+        h.session.trim_images(one - 1);
+        assert_eq!(pictures(&mut h), [0, 0, 0, 0]);
+        assert_eq!(h.session.blocks.len(), 4, "the blocks themselves stay");
     }
 
     #[test]

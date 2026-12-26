@@ -7,19 +7,22 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, Entity, EntityId, FocusHandle, Focusable, FontWeight,
-    MouseButton, MouseMoveEvent, Pixels, SharedString, Subscription, Task, Window, canvas, div, prelude::*,
-    px, relative,
+    AnyElement, App, Bounds, Context, CursorStyle, Entity, EntityId, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, PlatformInput, SharedString,
+    Subscription, Task, Window, WindowId, canvas, div, prelude::*, px, relative,
 };
 use rain_theme::{Theme, config};
 
 use crate::{
     actions::*,
+    closing::{self, Closing},
     fonts,
     glass::{self, Glass},
     palette::{Choice, Item, Palette, PaletteEvent},
     pane::{Pane, PaneEvent},
     placement,
+    reopen::{self, SavedTab, SavedWindow},
+    secure,
     settings::{self, Settings, dim_color, faint_color, hover_color, hsla},
     settings_tab::{SettingsEvent, SettingsTab},
     splits::{Axis, Direction, Divider, Splits},
@@ -36,6 +39,12 @@ const ROOM_FOR_SHORTCUT: f32 = 110.0;
 const ROOM_FOR_CLOSE: f32 = 84.0;
 /// Room for the window buttons.
 const TRAFFIC_LIGHTS: f32 = 86.0;
+/// Beside the row of tabs, and the button after it with the space before that.
+const EDGE: f32 = 10.0;
+const NEW_TAB: f32 = 28.0;
+const NEW_TAB_GAP: f32 = 6.0;
+/// A press that moves less than this is a click.
+const STEADY: f32 = 5.0;
 
 struct Overlay {
     palette: Entity<Palette>,
@@ -63,6 +72,17 @@ struct ShellTab {
     active: Entity<Pane>,
     /// Only the active pane is shown.
     zoomed: bool,
+    /// A program rang the bell while nobody was looking.
+    rang: bool,
+}
+
+/// A tab that was pressed, and may be dragged.
+struct PressedTab {
+    index: usize,
+    /// Where it was pressed, in the window.
+    at: Pixels,
+    /// How far that is from the tab's left edge, once it is being dragged.
+    grip: Option<f32>,
 }
 
 impl Tab {
@@ -120,6 +140,7 @@ pub struct Workspace {
     failure: Option<SharedString>,
     /// The divider being dragged.
     dragged: Option<Divider>,
+    pressed: Option<PressedTab>,
     /// Where the panes are, in the window.
     area: Bounds<Pixels>,
     strip: Strip,
@@ -131,10 +152,15 @@ pub struct Workspace {
     /// Where the window was last, and the task that will save that.
     placed: Bounds<Pixels>,
     placing: Option<Task<()>>,
+    /// The same place in the form it is saved in.
+    place: Option<String>,
+    id: WindowId,
+    /// A question about closing something is on screen.
+    asking: bool,
 }
 
 impl Workspace {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(saved: Option<SavedWindow>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut workspace = Self {
             tabs: Vec::new(),
             active: 0,
@@ -142,6 +168,7 @@ impl Workspace {
             overlay: None,
             failure: None,
             dragged: None,
+            pressed: None,
             area: Bounds::default(),
             strip: Strip::new(glass::is_motion_unwanted()),
             tabs_glass: None,
@@ -149,11 +176,18 @@ impl Workspace {
             system_dark: settings::system_is_dark(cx),
             placed: window.window_bounds().get_bounds(),
             placing: None,
+            place: placement::of(window, cx),
+            id: window.window_handle().window_id(),
+            asking: false,
         };
-        let home = cx.global::<Settings>().paths.home.clone();
-        // Started from a shell, Rain opens where that shell is.
-        let start = std::env::current_dir().ok().filter(|dir| dir.as_path() != "/").unwrap_or(home);
-        workspace.open_tab(start, window, cx);
+        if let Some(saved) = saved {
+            workspace.reopen(saved, window, cx);
+        }
+        if workspace.tabs.is_empty() {
+            let home = cx.global::<Settings>().paths.home.clone();
+            // Started from a shell, Rain opens where that shell is.
+            workspace.open_tab(reopen::shell_directory().unwrap_or(home), window, cx);
+        }
         cx.observe_window_appearance(window, |workspace, window, cx| {
             // Matching the window to a theme gets here too, and must not undo
             // the preview that caused it.
@@ -167,7 +201,103 @@ impl Workspace {
         .detach();
         cx.observe_global::<Settings>(|_, cx| cx.notify()).detach();
         cx.observe_window_bounds(window, Self::window_moved).detach();
+        // Right away as well, so windows are known in the order they opened.
+        reopen::remember(workspace.id, workspace.saved(cx), cx);
+        cx.observe_self(|workspace, cx| reopen::remember(workspace.id, workspace.saved(cx), cx)).detach();
+        cx.observe_window_activation(window, |workspace, window, cx| {
+            if window.is_window_active() {
+                reopen::used(workspace.id, cx);
+                workspace.stop_ringing(cx);
+            }
+            cx.defer(secure::check);
+        })
+        .detach();
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let asked = this.update(cx, |workspace, cx| {
+                let running = workspace.running(cx);
+                let ask = !running.is_empty();
+                if ask {
+                    workspace
+                        .ask(Closing::Window, running, window, cx, |_, window, _| window.remove_window());
+                }
+                ask
+            });
+            !asked.unwrap_or(false)
+        });
         workspace
+    }
+
+    /// Opens the tabs a window had before, with new shells.
+    fn reopen(&mut self, saved: SavedWindow, window: &mut Window, cx: &mut Context<Self>) {
+        let home = cx.global::<Settings>().paths.home.clone();
+        for tab in saved.tabs {
+            let splits = tab.splits.try_map(|cwd| {
+                // It may have been deleted, or be on a disk that isn't there.
+                let cwd = if cwd.is_dir() { cwd } else { &home };
+                self.open_pane(cwd.clone(), window, cx)
+            });
+            let Some(splits) = splits else { continue };
+            let panes: Vec<Entity<Pane>> = splits.panes().into_iter().map(|(pane, _)| pane).collect();
+            let active = panes[tab.active.min(panes.len() - 1)].clone();
+            let zoomed = tab.zoomed && panes.len() > 1;
+            self.tabs.push(Tab::Shell(ShellTab { splits, active, zoomed, rang: false }));
+            self.strip.found(self.tabs.len() - 1, Instant::now());
+        }
+        if !self.tabs.is_empty() {
+            self.activate(saved.active, window, cx);
+        }
+    }
+
+    /// What to bring back at the next start. The settings stay closed then.
+    fn saved(&self, cx: &App) -> SavedWindow {
+        let save = |tab: &ShellTab| {
+            Some(SavedTab {
+                splits: tab.splits.try_map(|pane| Some(pane.read(cx).session.cwd().to_owned()))?,
+                active: tab.panes().iter().position(|pane| *pane == tab.active)?,
+                zoomed: tab.zoomed,
+            })
+        };
+        let tabs = self.tabs.iter().filter_map(Tab::shell).filter_map(save).collect();
+        let before = self.tabs.iter().take(self.active + 1).filter(|tab| tab.shell().is_some()).count();
+        SavedWindow { place: self.place.clone(), tabs, active: before.saturating_sub(1) }
+    }
+
+    /// What would stop if the window closed.
+    pub fn running(&self, cx: &App) -> Vec<String> {
+        let panes: Vec<Entity<Pane>> = self.tabs.iter().flat_map(Tab::panes).collect();
+        closing::running(&panes, cx)
+    }
+
+    /// Closes something with `close`. If that would stop what is `running`, it
+    /// first asks whether to.
+    pub fn ask(
+        &mut self,
+        what: Closing,
+        running: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        close: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if running.is_empty() {
+            close(self, window, cx);
+            return;
+        }
+        // One question at a time.
+        if std::mem::replace(&mut self.asking, true) {
+            return;
+        }
+        let answer = closing::ask(what, &running, window, cx);
+        cx.spawn_in(window, async move |workspace, cx| {
+            let agreed = answer.await;
+            let _ = workspace.update_in(cx, |workspace, window, cx| {
+                workspace.asking = false;
+                if agreed {
+                    close(workspace, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Remembers the window's place once it stops moving.
@@ -176,12 +306,15 @@ impl Workspace {
         if std::mem::replace(&mut self.placed, bounds) == bounds {
             return;
         }
-        self.placing = Some(cx.spawn_in(window, async move |_, cx| {
+        self.placing = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(300)).await;
-            let _ = cx.update(|window, cx| {
-                if let Err(error) = placement::save(window, cx) {
+            let _ = this.update_in(cx, |workspace, window, cx| {
+                let Some(place) = placement::of(window, cx) else { return };
+                if let Err(error) = placement::save(&place, cx) {
                     log::warn!("could not remember the window's size: {error:#}");
                 }
+                workspace.place = Some(place);
+                cx.notify();
             });
         }));
     }
@@ -219,6 +352,11 @@ impl Workspace {
                 workspace.focused(pane, cx);
             }
             PaneEvent::Clicked => {}
+            PaneEvent::Dropped => {
+                workspace.close_overlay(cx);
+                workspace.focus_pane(pane, window, cx);
+            }
+            PaneEvent::Bell => workspace.ring(pane, window, cx),
         });
         self.events.insert(pane.entity_id(), events);
         Some(pane)
@@ -226,8 +364,9 @@ impl Workspace {
 
     fn open_tab(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pane) = self.open_pane(cwd, window, cx) else { return };
+        self.let_go_of_tab(cx);
         let at = (self.active + 1).min(self.tabs.len());
-        let tab = ShellTab { splits: Splits::new(pane.clone()), active: pane, zoomed: false };
+        let tab = ShellTab { splits: Splits::new(pane.clone()), active: pane, zoomed: false, rang: false };
         self.tabs.insert(at, Tab::Shell(tab));
         self.strip.opened(at, Instant::now());
         self.activate(at, window, cx);
@@ -296,8 +435,35 @@ impl Workspace {
         }
     }
 
+    /// Marks the tab of a program that rang the bell, unless it is in view. If
+    /// Rain isn't in front, its icon in the Dock jumps as well.
+    fn ring(&mut self, pane: &Entity<Pane>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.panes().contains(pane)) else { return };
+        let in_front = window.is_window_active();
+        let Some(tab) = self.tabs[index].shell_mut() else { return };
+        let in_view = in_front && index == self.active && (!tab.zoomed || tab.active == *pane);
+        // Once is enough, however often it rings.
+        if in_view || std::mem::replace(&mut tab.rang, true) {
+            return;
+        }
+        if !in_front && cfg!(not(feature = "driver")) {
+            window.request_attention();
+        }
+        cx.notify();
+    }
+
+    /// Takes the mark off the current tab.
+    fn stop_ringing(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tab()
+            && std::mem::take(&mut tab.rang)
+        {
+            cx.notify();
+        }
+    }
+
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = index.min(self.tabs.len().saturating_sub(1));
+        self.stop_ringing(cx);
         self.close_overlay(cx);
         if let Some(pane) = self.pane().cloned() {
             self.focus_pane(&pane, window, cx);
@@ -331,7 +497,39 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Closes the current pane, or the settings.
+    fn ask_to_close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab() else {
+            self.close_tab(self.active, window, cx);
+            return;
+        };
+        let pane = tab.active.clone();
+        let what = if tab.panes().len() > 1 { Closing::Pane } else { Closing::Tab };
+        let running = closing::running(std::slice::from_ref(&pane), cx);
+        self.ask(what, running, window, cx, move |workspace, window, cx| {
+            workspace.close_pane(&pane, window, cx);
+        });
+    }
+
+    fn ask_to_close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panes) = self.tabs.get(index).map(Tab::panes) else { return };
+        let running = closing::running(&panes, cx);
+        if running.is_empty() {
+            self.close_tab(index, window, cx);
+            return;
+        }
+        self.ask(Closing::Tab, running, window, cx, move |workspace, window, cx| {
+            // Others may have closed by themselves in the meantime.
+            let is_it = |tab: &Tab| tab.panes().iter().any(|pane| panes.contains(pane));
+            if let Some(index) = workspace.tabs.iter().position(is_it) {
+                workspace.close_tab(index, window, cx);
+            }
+        });
+    }
+
+    /// Closes a tab without asking.
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.let_go_of_tab(cx);
         let tab = self.tabs.remove(index);
         self.strip.closed(index, tab.title(cx), Instant::now());
         for pane in tab.panes() {
@@ -341,6 +539,8 @@ impl Workspace {
             self.events.remove(&settings.entity_id());
         }
         if self.tabs.is_empty() {
+            // Nothing is left to bring back.
+            reopen::forget(self.id, cx);
             window.remove_window();
             return;
         }
@@ -354,6 +554,48 @@ impl Workspace {
         let pane = self.pane().or_else(|| self.tabs.iter().rev().find_map(Tab::shell).map(|tab| &tab.active));
         let cwd = pane.map_or(home, |pane| pane.read(cx).session.cwd().to_owned());
         self.open_tab(cwd, window, cx);
+    }
+
+    /// How wide all tabs are together.
+    fn tabs_width(window: &Window) -> Pixels {
+        window.viewport_size().width - px(EDGE * 2.0 + NEW_TAB + NEW_TAB_GAP)
+    }
+
+    /// Moves the tab that is being dragged, and changes its position once it
+    /// covers half of another one.
+    fn drag_tab(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(PressedTab { index, at, grip }) = self.pressed else { return };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.let_go_of_tab(cx);
+            return;
+        }
+        let width = Self::tabs_width(window);
+        let along = |x: Pixels| (x - px(EDGE)) / width;
+        let grip = match grip {
+            Some(grip) => grip,
+            None if (event.position.x - at).abs() < px(STEADY) => return,
+            None => {
+                let grip = along(at) - self.strip.left(index);
+                self.activate(index, window, cx);
+                grip
+            }
+        };
+        let to = self.strip.hold(index, along(event.position.x) - grip);
+        if to != index {
+            let tab = self.tabs.remove(index);
+            self.tabs.insert(to, tab);
+            self.active = to;
+            self.strip.moved(index, to, Instant::now());
+        }
+        self.pressed = Some(PressedTab { index: to, at, grip: Some(grip) });
+        cx.notify();
+    }
+
+    fn let_go_of_tab(&mut self, cx: &mut Context<Self>) {
+        if self.pressed.take().is_some_and(|pressed| pressed.grip.is_some()) {
+            self.strip.release(Instant::now());
+            cx.notify();
+        }
     }
 
     fn drag_divider(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -590,6 +832,7 @@ impl Workspace {
         let title = tab.title(cx);
         let panes = tab.panes();
         let running = panes.iter().any(|pane| pane.read(cx).is_running());
+        let rang = tab.shell().is_some_and(|tab| tab.rang);
         let count = (panes.len() > 1).then(|| panes.len().to_string());
         let group = SharedString::from(format!("tab-{index}"));
         // ⌘9 goes to the last tab, however many there are.
@@ -611,7 +854,7 @@ impl Workspace {
             .hover(|button| button.bg(hsla(ui.border)))
             .on_click(cx.listener(move |workspace, _, window, cx| {
                 cx.stop_propagation();
-                workspace.close_tab(index, window, cx);
+                workspace.ask_to_close_tab(index, window, cx);
             }))
             .child("×");
         // Both sides are as wide, so the title is in the middle.
@@ -630,12 +873,18 @@ impl Workspace {
             .items_center()
             .gap(px(4.0))
             .rounded(px(TABS / 2.0 - 2.0))
-            .text_color(if active { hsla(ui.text) } else { dim_color(ui) })
+            .text_color(if active || rang { hsla(ui.text) } else { dim_color(ui) })
             .when(!active, |tab| tab.hover(|tab| tab.bg(hover_color(ui))))
             .on_click(cx.listener(move |workspace, _, window, cx| workspace.activate(index, window, cx)))
             .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |workspace, event: &MouseDownEvent, _, _| {
+                    workspace.pressed = Some(PressedTab { index, at: event.position.x, grip: None });
+                }),
+            )
+            .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(move |workspace, _, window, cx| workspace.close_tab(index, window, cx)),
+                cx.listener(move |workspace, _, window, cx| workspace.ask_to_close_tab(index, window, cx)),
             )
             .child(side().child(close))
             .child(
@@ -646,7 +895,8 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .gap(px(7.0))
-                    .when(running, |tab| {
+                    .when(rang, |tab| tab.child(bell(cx)))
+                    .when(running && !rang, |tab| {
                         tab.child(div().flex_none().size(px(6.0)).rounded_full().bg(hsla(ui.accent)))
                     })
                     .child(div().min_w_0().truncate().child(SharedString::from(title)))
@@ -665,13 +915,11 @@ impl Workspace {
 
     /// The tabs side by side, each with the same share once they rest.
     fn render_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        const EDGE: f32 = 10.0;
-        const NEW_TAB: f32 = 28.0;
         let layout = self.strip.layout(self.active, Instant::now());
         if layout.moving {
             window.request_animation_frame();
         }
-        let whole = window.viewport_size().width - px(EDGE * 2.0 + NEW_TAB + 6.0);
+        let whole = Self::tabs_width(window);
         let ui = cx.global::<Settings>().ui;
         let at = |place: Place| {
             div().absolute().top_0().bottom_0().left(relative(place.left)).w(relative(place.width)).p(px(2.0))
@@ -682,17 +930,27 @@ impl Workspace {
         let borders = layout.tabs.windows(2).filter_map(|pair| {
             let edge = pair[0].place.right();
             let near_mark = edge > layout.mark.left - 0.01 && edge < layout.mark.right() + 0.01;
-            (!near_mark).then(|| {
+            let dragging = pair[0].held || pair[1].held;
+            (!near_mark && !dragging).then(|| {
                 let line = div().absolute().left(relative(edge)).top(px(8.0)).bottom(px(8.0)).w(px(1.0));
                 line.bg(hsla(ui.text).opacity(0.14)).into_any_element()
             })
         });
         let borders: Vec<AnyElement> = borders.collect();
-        let tabs: Vec<AnyElement> = layout
-            .tabs
-            .iter()
-            .map(|Shown { place, grown, kind }| {
+        // The one being dragged goes over the others.
+        let (above, below): (Vec<&Shown>, Vec<&Shown>) = layout.tabs.iter().partition(|tab| tab.held);
+        let tabs: Vec<AnyElement> = below
+            .into_iter()
+            .chain(above)
+            .map(|Shown { place, grown, kind, held }| {
                 let tab = at(*place).overflow_hidden().opacity(*grown);
+                let tab = tab.when(*held, |tab| {
+                    // Hides the titles of those it passes.
+                    let cover = div().absolute().inset(px(2.0)).rounded(px(TABS / 2.0 - 2.0));
+                    let shade =
+                        div().size_full().rounded(px(TABS / 2.0 - 2.0)).bg(hsla(ui.text).opacity(0.13));
+                    tab.child(cover.bg(hsla(ui.raised)).child(shade))
+                });
                 match kind {
                     Kind::Open(index) => {
                         tab.child(self.render_tab(*index, whole * place.width, window, cx)).into_any_element()
@@ -733,7 +991,7 @@ impl Workspace {
             .px(px(EDGE))
             .flex()
             .items_start()
-            .gap(px(6.0))
+            .gap(px(NEW_TAB_GAP))
             .text_size(px(12.5))
             .child(bar)
             .child(new_tab)
@@ -745,15 +1003,18 @@ impl Workspace {
         let ui = cx.global::<Settings>().ui;
         let height = self.top_height(window);
         let title = self.tabs.get(self.active).map(|tab| tab.long_title(cx)).unwrap_or_default();
+        let rang = self.tabs.get(self.active).and_then(Tab::shell).is_some_and(|tab| tab.rang);
         let title = div()
             .h(px(TITLE_BAR))
             .pl(px(TRAFFIC_LIGHTS))
             .pr(px(14.0))
             .flex()
             .items_center()
+            .gap(px(7.0))
             .text_size(px(12.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(dim_color(ui))
+            .when(rang, |title| title.child(bell(cx)))
             .child(div().min_w_0().truncate().child(SharedString::from(title)));
         let tabs = if self.strip.is_needed(Instant::now()) {
             Some(self.render_tabs(window, cx))
@@ -812,7 +1073,7 @@ impl Workspace {
                 .justify_center()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |workspace, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.listener(move |workspace, event: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         if event.click_count == 2 {
                             if let Some(tab) = workspace.tab() {
@@ -898,6 +1159,17 @@ impl Workspace {
     }
 }
 
+/// The mark for a program that rang the bell.
+fn bell(cx: &App) -> gpui::Div {
+    let settings = cx.global::<Settings>();
+    div()
+        .flex_none()
+        .font(settings.font())
+        .text_size(px(11.0))
+        .text_color(hsla(settings.ui.accent))
+        .child("\u{f0f3}")
+}
+
 /// Writes a key binding the way macOS menus do.
 fn shortcut(binding: &gpui::KeyBinding) -> String {
     binding
@@ -976,15 +1248,19 @@ impl Render for Workspace {
             .font_family(".SystemUIFont")
             .bg(background)
             .key_context("Workspace")
-            .on_action(cx.listener(Self::new_tab))
-            .on_action(cx.listener(|w, _: &ClosePane, window, cx| {
-                if let Some(pane) = w.pane().cloned() {
-                    w.close_pane(&pane, window, cx);
-                } else {
-                    w.close_tab(w.active, window, cx);
+            .on_drag_move::<ExternalPaths>(|drag, window, cx| {
+                // After a key, GPUI ignores the pointer until it moves, and
+                // doesn't count files being dragged in. So tell it.
+                if window.last_input_was_keyboard() {
+                    let moved = PlatformInput::MouseMove(drag.event.clone());
+                    window.defer(cx, |window, cx| {
+                        window.dispatch_event(moved, cx);
+                    });
                 }
-            }))
-            .on_action(cx.listener(|w, _: &CloseTab, window, cx| w.close_tab(w.active, window, cx)))
+            })
+            .on_action(cx.listener(Self::new_tab))
+            .on_action(cx.listener(|w, _: &ClosePane, window, cx| w.ask_to_close_pane(window, cx)))
+            .on_action(cx.listener(|w, _: &CloseTab, window, cx| w.ask_to_close_tab(w.active, window, cx)))
             .on_action(cx.listener(|w, _: &SplitRight, window, cx| w.split(Axis::Horizontal, window, cx)))
             .on_action(cx.listener(|w, _: &SplitDown, window, cx| w.split(Axis::Vertical, window, cx)))
             .on_action(cx.listener(|w, _: &FocusLeft, window, cx| w.move_focus(Direction::Left, window, cx)))
@@ -1031,5 +1307,15 @@ impl Render for Workspace {
             .child(self.render_panes(cx))
             .children(overlay)
             .children(self.render_problem(window, cx))
+            .on_mouse_move(cx.listener(Self::drag_tab))
+            .on_mouse_up(MouseButton::Left, cx.listener(|w, _, _, cx| w.let_go_of_tab(cx)))
+            .when(self.pressed.as_ref().is_some_and(|pressed| pressed.grip.is_some()), |window| {
+                // While dragging, nothing else should react to the pointer.
+                let shield = div().absolute().inset_0().occlude();
+                let shield = shield.on_mouse_move(cx.listener(Self::drag_tab));
+                window.child(
+                    shield.on_mouse_up(MouseButton::Left, cx.listener(|w, _, _, cx| w.let_go_of_tab(cx))),
+                )
+            })
     }
 }

@@ -250,6 +250,27 @@ pub fn quote(text: &str, open: Option<char>) -> String {
     }
 }
 
+/// Writes a path so that a shell reads it back as one word. Control characters
+/// in it are spelled out: a line break in a file's name must not press Enter.
+pub fn quote_path(path: &str) -> String {
+    if !path.contains(char::is_control) {
+        return quote(path, None);
+    }
+    let mut out = String::from("$'");
+    for ch in path.chars() {
+        match ch {
+            '\\' | '\'' => out.extend(['\\', ch]),
+            _ if ch.is_control() => {
+                let bytes = ch.to_string().into_bytes();
+                out.extend(bytes.iter().map(|byte| format!("\\{byte:03o}")));
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Highlight {
     Command,
@@ -373,6 +394,27 @@ mod tests {
             }
         }
         assert_eq!(quote("~/My Dir/", None), "~/My\\ Dir/");
+    }
+
+    #[test]
+    fn shells_read_quoted_paths_back() {
+        let paths = [
+            "/plain/file.txt",
+            "/My Files/it's \"here\".png",
+            "/a$HOME/`id`/$(id)/!x/*?[a]{b,c}",
+            "/a&b;c|d<e>f(g)#h~i=j%k^l\\m",
+            "/Screenshot 2026-12-26 at 10.17.04\u{202f}AM.png",
+            "/é 世 🌧",
+            "/two\nlines '1' \\ \t7\u{1b}[31m\u{85}8",
+        ];
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            let quoted: Vec<String> = paths.iter().map(|path| quote_path(path)).collect();
+            assert!(!quoted.concat().contains(char::is_control));
+            let script = format!("printf '%s\\0' {}", quoted.join(" "));
+            let output = std::process::Command::new(shell).arg("-c").arg(script).output().unwrap();
+            let read = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(read.split_terminator('\0').collect::<Vec<_>>(), paths, "{shell}");
+        }
     }
 
     #[test]

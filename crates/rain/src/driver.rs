@@ -8,11 +8,19 @@
 //!   idle                waits until no command is running
 //!   scroll 300          scrolls up by this many points
 //!   move 200 300        moves the pointer (also: down, up, click)
+//!   drop 200 300 /a|/b  drags files over the window and drops them there
+//!   hold 200 300 /a|/b  the same without letting go of them
+//!   quit                asks to quit, as the Dock does
+//!   close               presses the window's red button
 //!   size 900 600        resizes the window
 //!   shot /tmp/a.png     saves the window as an image
+//!   copy /tmp/a.txt     saves what ⌘C would copy, and leaves the clipboard alone
 //!   time name           prints how long ago the last `time` or start was
 //!   ready               waits until the shell has started
 //!   run command         runs a shell command, with Rain's process id in $RAIN
+//!
+//! RAIN_SECURE=1 lets a password prompt switch on secure keyboard entry, as if
+//! the window had the focus. That holds for the whole Mac.
 //!
 //! RAIN_AT=x,y shows the window there, without giving it the focus, for looking
 //! at what macOS draws: glass, blur and transparency aren't in `shot` images.
@@ -21,9 +29,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gpui::{
-    AnyWindowHandle, App, AsyncApp, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, Task, WindowHandle,
-    WindowOptions, point, px, size,
+    AnyWindowHandle, App, AsyncApp, ExternalPaths, FileDropEvent, KeyUpEvent, Keystroke, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta,
+    ScrollEvent, Task, WindowHandle, WindowOptions, point, px, size,
 };
 
 use crate::workspace::Workspace;
@@ -41,7 +49,11 @@ pub fn hidden(options: WindowOptions) -> WindowOptions {
     options
 }
 
-pub fn run(window: Task<Result<WindowHandle<Workspace>>>, cx: &App) {
+pub fn run(window: Task<Result<WindowHandle<Workspace>>>, cx: &mut App) {
+    // A sheet from macOS would show up on screen, without its window.
+    if std::env::var_os("RAIN_AT").is_none() {
+        cx.set_prompt_builder(gpui::fallback_prompt_renderer);
+    }
     cx.spawn(async move |cx| {
         let done = async {
             let window = window.await?;
@@ -86,6 +98,24 @@ fn show_without_focus() {
             let _: () = msg_send![&window, orderFrontRegardless];
         }
     }
+}
+
+/// Presses the red button of the window that the script plays in.
+fn press_close(window: &gpui::Window) -> Result<()> {
+    use objc2::{msg_send, runtime::AnyObject};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { anyhow::bail!("not a Mac window") };
+    let view = handle.ns_view.as_ptr().cast::<AnyObject>();
+    // SAFETY: plain AppKit calls on the main thread, with the window's own view.
+    // The press waits for GPUI to be done with the window.
+    unsafe {
+        let window: *mut AnyObject = msg_send![view, window];
+        let nothing = std::ptr::null_mut::<AnyObject>();
+        let _: () = msg_send![window, performSelector: objc2::sel!(performClose:), withObject: nothing,
+            afterDelay: 0.0f64];
+    }
+    Ok(())
 }
 
 async fn wait(ms: u64, cx: &AsyncApp) {
@@ -190,6 +220,43 @@ async fn step(line: &str, window: WindowHandle<Workspace>, cx: &mut AsyncApp) ->
                 window.draw(cx).clear(cx);
             })?;
             wait(40, cx).await;
+        }
+        "drop" | "hold" => {
+            let (_, paths) =
+                rest.match_indices(' ').nth(1).map(|(at, _)| rest.split_at(at + 1)).context("no files")?;
+            let (position, paths) = (at(&numbers), paths.split('|').map(Into::into).collect());
+            let mut events = vec![
+                PlatformInput::FileDrop(FileDropEvent::Entered { position, paths: ExternalPaths(paths) }),
+                PlatformInput::FileDrop(FileDropEvent::Pending { position }),
+            ];
+            if command == "drop" {
+                // What GPUI makes of `Submit`, which also brings Rain in front.
+                let button = MouseButton::Left;
+                let up = MouseUpEvent { button, position, modifiers, click_count: 1 };
+                events.push(PlatformInput::MouseUp(up));
+                events.push(PlatformInput::FileDrop(FileDropEvent::Exited));
+            }
+            for event in events {
+                any.update(cx, |_, window, cx| window.dispatch_event(event, cx))?;
+                any.update(cx, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                })?;
+            }
+            wait(60, cx).await;
+        }
+        "copy" => {
+            let pane = window.update(cx, |workspace, _, _| workspace.pane().cloned())?.context("no pane")?;
+            let text = pane.update(cx, |pane, _| pane.text_to_copy());
+            std::fs::write(rest, text.unwrap_or_else(|| "(nothing)".to_owned()))?;
+        }
+        "close" => {
+            any.update(cx, |_, window, _| press_close(window))??;
+            wait(200, cx).await;
+        }
+        "quit" => {
+            cx.update(|cx| cx.quit());
+            wait(100, cx).await;
         }
         "shot" => {
             any.update(cx, |_, window, cx| {

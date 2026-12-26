@@ -1,6 +1,6 @@
 //! Draws the list of command blocks, or a full-screen program on its own.
 
-use std::{sync::Arc, time::Duration};
+use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     App, Bounds, ContentMask, Corners, Element, ElementId, ElementInputHandler, Entity, FontWeight,
@@ -9,7 +9,7 @@ use gpui::{
 };
 use rain_term::{
     CursorStyle,
-    screen::{PlacedImage, Position, Size, View},
+    screen::{self, PlacedImage, Position, Size, View},
     session::{BlockId, Outcome},
 };
 use rain_theme::config::CursorShape;
@@ -17,8 +17,9 @@ use rain_theme::config::CursorShape;
 use crate::{
     editor::Flow,
     input, paint,
-    pane::Pane,
+    pane::{Pane, Selection},
     settings::{Metrics, Settings, faint_color, hover_color, hsla, selected_color},
+    watermark,
 };
 
 /// Space left of the text for a block's drop.
@@ -36,12 +37,20 @@ pub enum BlockAction {
     Rerun,
 }
 
+/// A command and where its lines break. Commands don't change, so this is only
+/// worked out again when the width does.
+#[derive(Debug)]
+pub struct Wrapped {
+    pub command: SharedString,
+    pub flow: Flow,
+    cols: usize,
+}
+
 /// The part of a block above its output.
 #[derive(Debug, Clone)]
 pub struct Header {
     pub directory: Option<SharedString>,
-    pub command: SharedString,
-    pub flow: Flow,
+    pub wrapped: Rc<Wrapped>,
     pub height: Pixels,
 }
 
@@ -85,6 +94,8 @@ pub struct BlocksLayout {
     pub extents: Vec<Extent>,
     /// When an animated image shows its next frame, on the pane's clock.
     pub next_frame: Option<u64>,
+    /// Nothing is there but the place to type.
+    pub empty: bool,
 }
 
 impl BlocksLayout {
@@ -146,6 +157,7 @@ impl Pane {
             self.place_blocks(&mut layout, padding, metrics, dropped);
         }
         self.blocks = layout;
+        self.blocks.empty = self.is_empty();
     }
 
     fn place_fullscreen(&mut self, layout: &mut BlocksLayout, rows: u16) {
@@ -225,7 +237,7 @@ impl Pane {
         self.session.rest(&[id]);
     }
 
-    fn header(&self, index: usize, cols: u16, metrics: &Metrics) -> Option<Header> {
+    fn header(&mut self, index: usize, cols: u16, metrics: &Metrics) -> Option<Header> {
         let block = &self.session.blocks()[index];
         if block.is_startup() {
             return None;
@@ -235,12 +247,21 @@ impl Pane {
         let directory = previous
             .is_none_or(|previous| previous.cwd != block.cwd)
             .then(|| self.short_path(&block.cwd).into());
-        let flow = Flow::new(&block.command, usize::from(cols).saturating_sub(META_COLS).max(10));
+        let cols = usize::from(cols).saturating_sub(META_COLS).max(10);
+        let wrapped = match self.wrapped.get(&block.id) {
+            Some(wrapped) if wrapped.cols == cols => wrapped.clone(),
+            _ => {
+                let (command, flow) = (block.command.clone().into(), Flow::new(&block.command, cols));
+                let wrapped = Rc::new(Wrapped { command, flow, cols });
+                self.wrapped.insert(block.id, wrapped.clone());
+                wrapped
+            }
+        };
         let height = px(TOP)
             + if directory.is_some() { px(DIRECTORY) } else { px(0.0) }
-            + metrics.line * flow.rows.len() as f32
+            + metrics.line * wrapped.flow.rows.len() as f32
             + px(4.0);
-        Some(Header { directory, command: block.command.clone().into(), flow, height })
+        Some(Header { directory, wrapped, height })
     }
 
     fn place_blocks(
@@ -275,8 +296,12 @@ impl Pane {
         layout.total = sizes.iter().fold(px(0.0), |sum, (_, rows, _, head)| sum + height(*rows, *head));
 
         // Blocks that were removed at the top are gone from the total too.
-        let ids = self.session.blocks();
-        let removed = self.blocks.extents.iter().filter(|old| ids.iter().all(|block| block.id != old.id));
+        let oldest = self.session.blocks().first().map(|block| block.id);
+        let is_gone = |id: BlockId| oldest.is_none_or(|oldest| id < oldest);
+        if self.wrapped.len() > count {
+            self.wrapped.retain(|id, _| !is_gone(*id));
+        }
+        let removed = self.blocks.extents.iter().filter(|old| is_gone(old.id));
         let removed = removed.fold(px(0.0), |sum, old| sum + height(old.rows, old.head));
         // The input bar takes its room at the bottom, where scrolling counts from.
         let taller = bounds.size.height - self.blocks.bounds.size.height;
@@ -370,6 +395,8 @@ impl Element for BlocksElement {
         let metrics = Metrics::new(window, cx);
         self.pane.update(cx, |pane, cx| {
             pane.layout_blocks(bounds, &metrics, cx);
+            pane.drop_textures(window);
+            pane.look_for_password(cx);
             if std::mem::take(&mut pane.reflowing) {
                 window.request_animation_frame();
             }
@@ -442,6 +469,10 @@ pub fn label(
 
 impl Painter {
     fn paint(&mut self, pane: &Entity<Pane>, window: &mut Window, cx: &mut App) {
+        if self.layout.empty {
+            let tips = pane.update(cx, |pane, _| pane.shows_tips());
+            watermark::paint(self.layout.bounds, tips, hsla(cx.global::<Settings>().ui.text), window);
+        }
         let placed = std::mem::take(&mut self.layout.placed);
         // A see-through window can't hide text under the bar of a long block,
         // so nothing is drawn there in the first place.
@@ -473,7 +504,7 @@ impl Painter {
         let ui = cx.global::<Settings>().ui;
         let (selected, hovered) = {
             let pane = pane.read(cx);
-            (pane.selected_block == Some(block.id), pane.hovered_block == Some(block.id))
+            (pane.is_selected(block.id), pane.hovered_block == Some(block.id))
         };
         if selected {
             window.paint_quad(fill(block.bounds, selected_color(ui)));
@@ -518,7 +549,7 @@ impl Painter {
         let color = match block.outcome {
             Some(outcome) if outcome.exit != 0 => hsla(ui.error),
             None => hsla(ui.accent).opacity(if pane.blink { 1.0 } else { 0.45 }),
-            _ if pane.selected_block == Some(block.id) => hsla(ui.accent),
+            _ if pane.is_selected(block.id) => hsla(ui.accent),
             _ => hsla(ui.faint),
         };
         drop(point(block.grid.x - px(RAIL) + px(4.0), y + self.metrics.line / 2.0), color, window);
@@ -550,9 +581,9 @@ impl Painter {
 
     fn command(&self, header: &Header, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
         let color = hsla(cx.global::<Settings>().ui.text);
-        for (index, row) in header.flow.rows.iter().enumerate() {
+        for (index, row) in header.wrapped.flow.rows.iter().enumerate() {
             let at = point(at.x, at.y + self.metrics.line * index as f32);
-            let text = header.command[row.start..row.end].replace('\t', " ");
+            let text = header.wrapped.command[row.start..row.end].replace('\t', " ");
             self.mono(&text, at, color, true, window, cx);
         }
     }
@@ -607,9 +638,9 @@ impl Painter {
         window.paint_quad(fill(rule, hsla(ui.border)));
         let at = point(block.grid.x, bar.top() + px(6.0));
         self.status(block, at.y, pane, window, cx);
-        let first = &header.flow.rows[0];
-        let more = if header.flow.rows.len() > 1 { " …" } else { "" };
-        let text = format!("{}{more}", &header.command[first.start..first.end]);
+        let first = &header.wrapped.flow.rows[0];
+        let more = if header.wrapped.flow.rows.len() > 1 { " …" } else { "" };
+        let text = format!("{}{more}", &header.wrapped.command[first.start..first.end]);
         self.mono(&text, at, hsla(ui.text), true, window, cx);
         let right = bounds.right() - (block.grid.x - bounds.left() - px(RAIL));
         self.meta(block, point(right, at.y), window, cx);
@@ -640,9 +671,16 @@ impl Painter {
         for (index, row) in view.rows.iter().enumerate() {
             paint::fills(row, row_at(view.first + index), &self.metrics, window);
         }
-        let selection = pane.read(cx).selection.filter(|selection| selection.block == block.id);
-        if let Some(selection) = selection {
-            let (from, to) = selection.range();
+        let selected = match pane.read(cx).selection {
+            Some(Selection::Text(text)) if text.block == block.id => Some(text.range()),
+            // Blocks are marked as a whole, along with their commands.
+            Some(Selection::All) if self.layout.fullscreen || self.layout.standard => {
+                let end = Position { row: block.rows.max(1) - 1, col: self.layout.cols - 1 };
+                Some((Position { row: 0, col: 0 }, end))
+            }
+            _ => None,
+        };
+        if let Some((from, to)) = selected {
             let color = hsla(cx.global::<Settings>().theme.selection);
             for row in from.row.max(view.first)..(to.row + 1).min(view.first + view.rows.len()) {
                 let left = if row == from.row { from.col } else { 0 };
@@ -741,7 +779,7 @@ impl Painter {
             self.mono(&composing, at, color, false, window, cx);
             return;
         }
-        if cursor.password {
+        if pane.read(cx).password {
             self.mono("\u{f023}", at, color, false, window, cx);
             return;
         }
@@ -767,7 +805,7 @@ impl Painter {
     fn images(&self, block: &Placed, below: bool, pane: &Entity<Pane>, window: &mut Window, cx: &mut App) {
         let view = &block.view;
         for image in view.images.iter().filter(|image| image.below_text == below) {
-            let data = pane.update(cx, |pane, _| pane.texture(block.id, image));
+            let Some(data) = pane.update(cx, |pane, _| pane.texture(block.id, image)) else { continue };
             let (target, whole) = self.image_bounds(image, block);
             // The mask cuts the image to the part of the block in view.
             if let Err(error) = window.paint_image(target, whole, Corners::default(), data, 0, false) {
@@ -795,7 +833,7 @@ impl Painter {
         let (scale_x, scale_y) = (target.size.width / sw, target.size.height / sh);
         let whole = Bounds::new(
             point(origin.x - scale_x * sx, origin.y - scale_y * sy),
-            size(scale_x * image.pixels.width as f32, scale_y * image.pixels.height as f32),
+            size(scale_x * image.size[0] as f32, scale_y * image.size[1] as f32),
         );
         (target, whole)
     }
@@ -816,13 +854,11 @@ fn drop(at: Point<Pixels>, color: Hsla, window: &mut Window) {
     }
 }
 
-/// Uploads an image's pixels in the form GPUI draws.
-pub fn render_image(image: &PlacedImage) -> Arc<gpui::RenderImage> {
-    let pixels = &image.pixels;
-    // GPUI reads these bytes as BGRA, which is how the engine stores them.
-    let buffer = image::RgbaImage::from_raw(pixels.width, pixels.height, pixels.bgra.clone())
-        .unwrap_or_else(|| image::RgbaImage::new(1, 1));
-    Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buffer)]))
+/// Puts an image's pixels in the form GPUI draws.
+pub fn render_image(pixels: screen::Pixels) -> Option<Arc<gpui::RenderImage>> {
+    // GPUI reads these bytes as BGRA, which is how the engine gives them.
+    let buffer = image::RgbaImage::from_raw(pixels.width, pixels.height, pixels.bgra)?;
+    Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
 #[cfg(test)]

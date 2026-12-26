@@ -5,19 +5,21 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     process::Command,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyContext,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
-    ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, canvas, div, point, prelude::*, px,
-    uniform_list,
+    AnyElement, App, Bounds, ClipboardItem, Context, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollEvent, ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, canvas, div, point,
+    prelude::*, px, uniform_list,
 };
 use rain_suggest::{
     complete::{Candidate, Completions, Kind, Names, Query},
+    lex,
     native::{self, Environment},
 };
 use rain_term::{
@@ -33,13 +35,14 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     actions::*,
     activity::Activity,
-    blocks::{self, BlockAction, BlocksElement, BlocksLayout},
+    blocks::{self, BlockAction, BlocksElement, BlocksLayout, Wrapped},
     editor::{Editor, Flow, Motion, next_word},
     find::Find,
     glass::{self, Glass},
     input::{InputElement, InputLayout},
+    secure,
     settings::{Settings, dim_color, faint_color, hover_color, hsla, selected_color},
-    text_input,
+    text_input, watermark,
 };
 
 /// How long the menu waits for zsh before showing what Rain knows itself.
@@ -54,21 +57,37 @@ const MENU_MARGIN: f32 = 18.0;
 const INPUT_MARGIN: f32 = 8.0;
 const INPUT_RADIUS: f32 = 13.0;
 
+/// Stands for something running that Rain doesn't know the name of.
+pub const UNNAMED: &str = "A program";
+
 pub enum PaneEvent {
     Exited,
     TitleChanged,
     /// The mouse was pressed somewhere in the pane.
     Clicked,
+    /// Files were dropped on it, so it should have the focus.
+    Dropped,
+    /// A program rang the bell.
+    Bell,
 }
 
+/// What is selected in the output.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Selection {
+pub enum Selection {
+    Text(TextSelection),
+    /// Every block with its command, or everything in an ordinary terminal.
+    All,
+}
+
+/// Part of the text of a block.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextSelection {
     pub block: BlockId,
     anchor: (Position, Position),
     head: (Position, Position),
 }
 
-impl Selection {
+impl TextSelection {
     pub fn range(&self) -> (Position, Position) {
         (self.anchor.0.min(self.head.0), self.anchor.1.max(self.head.1))
     }
@@ -127,6 +146,8 @@ pub struct Pane {
     pub last_total: Pixels,
     /// Rows dropped from the top of each block, as of the last look.
     dropped: HashMap<BlockId, usize>,
+    /// Where the lines of each command break.
+    pub wrapped: HashMap<BlockId, Rc<Wrapped>>,
     /// Rows dropped since the last layout.
     pub dropped_rows: usize,
     pub reflowing: bool,
@@ -164,6 +185,8 @@ pub struct Pane {
     /// The last command that ran here, for predicting the next.
     previous: Option<String>,
     program_title: Option<String>,
+    /// A program asks for a password.
+    pub password: bool,
     textures: HashMap<(BlockId, (u32, u64)), Arc<gpui::RenderImage>>,
     complete_task: Option<Task<()>>,
     ghost_task: Option<Task<()>>,
@@ -239,7 +262,9 @@ impl Pane {
                 cx.background_executor().timer(BLINK).await;
                 let alive = this.update(cx, |pane, cx| {
                     pane.blink = !pane.blink;
-                    if cx.active_window().is_some() || pane.session.running().is_some() {
+                    // In the background, only a running command has something new
+                    // to show: how long it has taken.
+                    if cx.active_window().is_some() || pane.is_running() {
                         cx.notify();
                     }
                 });
@@ -290,6 +315,7 @@ impl Pane {
             scroll: px(0.0),
             last_total: px(0.0),
             dropped: HashMap::new(),
+            wrapped: HashMap::new(),
             dropped_rows: 0,
             reflowing: false,
             blink: true,
@@ -316,6 +342,7 @@ impl Pane {
             git: None,
             previous: None,
             program_title: None,
+            password: false,
             textures: HashMap::new(),
             complete_task: None,
             ghost_task: None,
@@ -395,8 +422,34 @@ impl Pane {
         self.session.current_command().is_some()
     }
 
-    pub fn texture(&mut self, block: BlockId, image: &PlacedImage) -> Arc<gpui::RenderImage> {
-        self.textures.entry((block, image.key)).or_insert_with(|| blocks::render_image(image)).clone()
+    /// Call for every frame. Programs often turn the echo off without a word.
+    pub fn look_for_password(&mut self, cx: &mut Context<Self>) {
+        let password = self.session.wants_password();
+        if std::mem::replace(&mut self.password, password) != password {
+            cx.defer(secure::check);
+        }
+    }
+
+    /// What would stop if the pane closed.
+    pub fn busy_with(&self) -> Option<String> {
+        if !self.session.is_busy() {
+            return None;
+        }
+        // Without integration there is only the title, if the shell sets one.
+        let command = self.session.current_command().or(self.program_title.as_deref());
+        let line = command.and_then(|command| command.trim().lines().next());
+        Some(line.unwrap_or(UNNAMED).to_owned())
+    }
+
+    /// What the GPU gets to draw an image. Nothing while it is still being sent.
+    pub fn texture(&mut self, block: BlockId, image: &PlacedImage) -> Option<Arc<gpui::RenderImage>> {
+        let key = (block, image.key);
+        if let Some(texture) = self.textures.get(&key) {
+            return Some(texture.clone());
+        }
+        let texture = blocks::render_image(self.session.find_mut(block)?.screen.pixels(image)?)?;
+        self.textures.insert(key, texture.clone());
+        Some(texture)
     }
 
     /// Redraws when the next frame of an animated image is due.
@@ -410,8 +463,8 @@ impl Pane {
         });
     }
 
-    /// Frees images that are no longer on screen.
-    fn drop_textures(&mut self, window: &mut Window) {
+    /// Frees images that are no longer on screen. Call after a layout.
+    pub fn drop_textures(&mut self, window: &mut Window) {
         let shown: Vec<_> = self
             .blocks
             .placed
@@ -497,8 +550,10 @@ impl Pane {
             }
             self.dropped.insert(id, now);
             self.dropped_rows += rows;
-            if let Some(selection) = self.selection.filter(|selection| selection.block == id) {
-                self.selection = selection.moved_up(rows);
+            if let Some(Selection::Text(text)) = self.selection
+                && text.block == id
+            {
+                self.selection = text.moved_up(rows).map(Selection::Text);
             }
             if let Some((_, ends, at)) = self.drag_from.filter(|(block, ..)| *block == id) {
                 self.drag_from = moved_up(ends, rows).map(|ends| (id, ends, at));
@@ -537,7 +592,7 @@ impl Pane {
 
     fn handle_request(&mut self, request: Request, cx: &mut Context<Self>) {
         match request {
-            Request::Bell => {}
+            Request::Bell => cx.emit(PaneEvent::Bell),
             Request::Title(title) => {
                 self.program_title = Some(title);
                 cx.emit(PaneEvent::TitleChanged);
@@ -678,55 +733,16 @@ impl Pane {
         }
     }
 
-    /// Handles a key at the shell's own prompt that is for Rain. The shell
-    /// gets all others.
-    fn line_key(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
-        if self.session.line().is_none() {
-            return false;
-        }
-        let modifiers = keystroke.modifiers;
-        let held = (modifiers.control, modifiers.alt, modifiers.shift);
-        let (plain, control, alt) = ((false, false, false), (true, false, false), (false, true, false));
-        let key = keystroke.key.as_str();
-        if let Some(menu) = &self.menu {
-            let selected = menu.selected;
-            match key {
-                "up" if held == plain => return self.move_in_menu(-1, cx),
-                "down" if held == plain => return self.move_in_menu(1, cx),
-                "p" if held == control => return self.move_in_menu(-1, cx),
-                "n" if held == control => return self.move_in_menu(1, cx),
-                "tab" if held == (false, false, true) => return self.move_in_menu(-1, cx),
-                "enter" if held == plain => {
-                    self.accept_completion(selected, cx);
-                    return true;
-                }
-                "escape" if held == plain => {
-                    self.close_menu();
-                    cx.notify();
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        match key {
-            "tab" if held == plain => {
-                if !self.move_in_menu(1, cx) {
-                    self.ask(Asked::Tab, cx);
-                }
-                true
-            }
-            "space" if held == control => {
-                self.ask(Asked::Menu, cx);
-                true
-            }
-            "right" if held == plain => self.accept_ghost(None, cx),
-            "e" | "f" if held == control => self.accept_ghost(None, cx),
-            "right" | "f" if held == alt => {
-                let word = next_word(&self.ghost).len();
-                self.accept_ghost(Some(word), cx)
-            }
-            _ => false,
-        }
+    /// Whether keys for suggestions and the menu mean something here.
+    fn takes_suggestions(&self) -> bool {
+        // While an input method is composing, every key is its business.
+        self.session.at_prompt() || (self.session.line().is_some() && self.editor.marked().is_none())
+    }
+
+    /// Does something in Rain's own editor. Anywhere else, the key goes on to
+    /// the shell or the program.
+    fn in_editor(&mut self, cx: &mut Context<Self>, act: impl FnOnce(&mut Self, &mut Context<Self>)) {
+        if self.session.at_prompt() { act(self, cx) } else { cx.propagate() }
     }
 
     /// Acts on the shell's line once it has every key typed so far.
@@ -992,7 +1008,7 @@ impl Pane {
     }
 
     fn accept_ghost(&mut self, part: Option<usize>, cx: &mut Context<Self>) -> bool {
-        if self.ghost.is_empty() || !self.typing().at_end() {
+        if self.ghost.is_empty() || !self.typing().at_end() || !self.takes_suggestions() {
             return false;
         }
         let ghost = std::mem::take(&mut self.ghost);
@@ -1013,27 +1029,31 @@ impl Pane {
     // ---- Editor actions ----
 
     fn tab(&mut self, _: &Complete, _: &mut Window, cx: &mut Context<Self>) {
-        if self.move_in_menu(1, cx) {
-            return;
-        }
-        let accept = cx.global::<Settings>().config.input.tab == Tab::Accept;
-        if !(accept && self.accept_ghost(None, cx)) {
-            self.complete(true, cx);
+        if !self.takes_suggestions() {
+            cx.propagate();
+        } else if !self.move_in_menu(1, cx) {
+            self.ask(Asked::Tab, cx);
         }
     }
 
     fn tab_back(&mut self, _: &CompleteBack, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_in_menu(-1, cx);
+        if !self.move_in_menu(-1, cx) {
+            cx.propagate();
+        }
     }
 
     fn open_menu(&mut self, _: &OpenMenu, _: &mut Window, cx: &mut Context<Self>) {
-        self.complete(true, cx);
+        if self.takes_suggestions() { self.ask(Asked::Menu, cx) } else { cx.propagate() }
     }
 
     fn enter(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = &self.menu {
             let index = menu.selected;
             self.accept_completion(index, cx);
+            return;
+        }
+        if !self.session.at_prompt() {
+            cx.propagate();
             return;
         }
         // Enter confirms text an input method is composing.
@@ -1080,14 +1100,19 @@ impl Pane {
     }
 
     fn newline(&mut self, _: &InsertNewline, _: &mut Window, cx: &mut Context<Self>) {
-        self.close_menu();
-        self.editor.insert("\n");
-        self.edited(cx);
+        self.in_editor(cx, |pane, cx| {
+            pane.close_menu();
+            pane.editor.insert("\n");
+            pane.edited(cx);
+        });
     }
 
     fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
         if self.menu.is_some() {
             self.close_menu();
+        } else if !self.session.at_prompt() {
+            cx.propagate();
+            return;
         } else if self.find.is_some() {
             self.find = None;
         } else if self.selected_block.is_some() || self.selection.is_some() {
@@ -1101,13 +1126,19 @@ impl Pane {
     }
 
     fn clear_line(&mut self, _: &ClearLine, _: &mut Window, cx: &mut Context<Self>) {
-        self.editor.reset();
-        self.close_menu();
-        self.edited(cx);
+        self.in_editor(cx, |pane, cx| {
+            pane.editor.reset();
+            pane.close_menu();
+            pane.edited(cx);
+        });
     }
 
     fn up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
         if self.move_in_menu(-1, cx) {
+            return;
+        }
+        if !self.session.at_prompt() {
+            cx.propagate();
             return;
         }
         if self.walk.is_none() && self.editor.go_vertical(false, false, self.input_layout.cols) {
@@ -1119,6 +1150,10 @@ impl Pane {
 
     fn down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
         if self.move_in_menu(1, cx) {
+            return;
+        }
+        if !self.session.at_prompt() {
+            cx.propagate();
             return;
         }
         if self.walk.is_none() {
@@ -1167,20 +1202,20 @@ impl Pane {
 
     fn right(&mut self, _: &MoveRight, _: &mut Window, cx: &mut Context<Self>) {
         if !self.accept_ghost(None, cx) {
-            self.go(Motion::Right, false, cx);
+            self.in_editor(cx, |pane, cx| pane.go(Motion::Right, false, cx));
         }
     }
 
     fn word_right(&mut self, _: &MoveWordRight, _: &mut Window, cx: &mut Context<Self>) {
         let word = next_word(&self.ghost).len();
         if !self.accept_ghost(Some(word), cx) {
-            self.go(Motion::WordRight, false, cx);
+            self.in_editor(cx, |pane, cx| pane.go(Motion::WordRight, false, cx));
         }
     }
 
     fn line_end(&mut self, _: &MoveLineEnd, _: &mut Window, cx: &mut Context<Self>) {
         if !self.accept_ghost(None, cx) {
-            self.go(Motion::LineEnd, false, cx);
+            self.in_editor(cx, |pane, cx| pane.go(Motion::LineEnd, false, cx));
         }
     }
 
@@ -1190,11 +1225,13 @@ impl Pane {
     }
 
     fn end_input(&mut self, _: &DeleteOrExit, _: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_empty() {
-            self.session.text("\x04");
-        } else {
-            self.remove(Motion::Right, cx);
-        }
+        self.in_editor(cx, |pane, cx| {
+            if pane.editor.is_empty() {
+                pane.session.text("\x04");
+            } else {
+                pane.remove(Motion::Right, cx);
+            }
+        });
     }
 
     // ---- Clipboard and blocks ----
@@ -1207,15 +1244,40 @@ impl Pane {
 
     /// The text selected with the mouse in a block.
     pub fn selected_text(&mut self) -> Option<String> {
-        let selection = self.selection?;
+        let Some(Selection::Text(selection)) = self.selection else { return None };
         let block = self.session.find_mut(selection.block)?;
         let (from, to) = selection.range();
         block.screen.text(from, to).ok()
     }
 
-    fn text_to_copy(&mut self) -> Option<String> {
-        if self.selection.is_some() {
-            return self.selected_text();
+    /// Whether a block is selected as a whole.
+    pub fn is_selected(&self, id: BlockId) -> bool {
+        self.selected_block == Some(id) || self.selection == Some(Selection::All)
+    }
+
+    /// Every command with its output, or all that is in an ordinary terminal.
+    fn everything(&self) -> String {
+        if self.session.is_standard() || self.is_fullscreen() {
+            let screen = self.session.blocks().last().map(|block| &block.screen);
+            return screen.and_then(|screen| screen.all_text().ok()).unwrap_or_default();
+        }
+        let blocks = self.session.blocks().iter().map(|block| {
+            let output = block.screen.all_text().unwrap_or_default();
+            [block.command.trim_end(), output.trim_end()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        blocks.filter(|block| !block.is_empty()).collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// What copying would put on the clipboard.
+    pub fn text_to_copy(&mut self) -> Option<String> {
+        match self.selection {
+            Some(Selection::Text(_)) => return self.selected_text(),
+            Some(Selection::All) => return Some(self.everything()).filter(|text| !text.is_empty()),
+            None => {}
         }
         if let Some(id) = self.selected_block {
             return self.session.find_mut(id)?.screen.all_text().ok();
@@ -1244,8 +1306,38 @@ impl Pane {
         }
     }
 
+    /// Types the paths of dropped files, wherever text goes at the moment.
+    fn dropped(&mut self, files: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
+        let paths = files.paths().iter().map(|path| lex::quote_path(&path.to_string_lossy()));
+        let mut text = paths.collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            return;
+        }
+        cx.emit(PaneEvent::Dropped);
+        // In a command, the next word can follow right away. A program gets
+        // the paths and nothing else.
+        if !self.session.is_busy() {
+            text.push(' ');
+        }
+        if self.session.at_prompt() {
+            self.editor.insert(&text);
+            self.edited(cx);
+        } else {
+            self.session.paste(&text);
+            self.scroll = px(0.0);
+            cx.notify();
+        }
+    }
+
+    /// Selects what is typed in the input bar, or else all output.
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        self.editor.select_all();
+        self.selected_block = None;
+        self.selection = None;
+        if self.session.at_prompt() && !self.editor.is_empty() {
+            self.editor.select_all();
+        } else {
+            self.selection = Some(Selection::All);
+        }
         cx.notify();
     }
 
@@ -1341,11 +1433,6 @@ impl Pane {
         // Text goes through the input method, which also handles dead keys.
         // While one is composing, every key is its business.
         if self.editor.marked().is_some() || (types_text && !block.screen.wants_every_key()) {
-            return;
-        }
-        if self.line_key(keystroke, cx) {
-            self.scroll = px(0.0);
-            cx.stop_propagation();
             return;
         }
         let input = KeyInput {
@@ -1469,13 +1556,17 @@ impl Pane {
             _ => (position, position),
         };
         if self.selecting.is_some() {
-            self.selection = Some(Selection { block: id, anchor: ends, head: ends });
+            self.selection = Some(Selection::Text(TextSelection { block: id, anchor: ends, head: ends }));
         }
         self.dragging = true;
         self.drag_from = Some((id, ends, event.position));
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Files on their way to a drop come by as a pressed mouse.
+        if cx.has_active_drag() {
+            return;
+        }
         let pressed = event.pressed_button == Some(MouseButton::Left);
         let button = (pressed && self.mouse_down_in_program).then_some(Button::Left);
         if !self.dragging
@@ -1502,7 +1593,7 @@ impl Pane {
             (Some(by), Some(block)) => block.screen.expand(position, by).unwrap_or((position, position)),
             _ => (position, position),
         };
-        self.selection = Some(Selection { block: id, anchor, head });
+        self.selection = Some(Selection::Text(TextSelection { block: id, anchor, head }));
         cx.notify();
     }
 
@@ -1571,7 +1662,7 @@ impl Pane {
     }
 
     fn input_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.pressed_button == Some(MouseButton::Left) && !self.dragging {
+        if event.pressed_button == Some(MouseButton::Left) && !self.dragging && !cx.has_active_drag() {
             let offset = self.input_offset(event.position);
             self.editor.move_to(offset, true);
             cx.notify();
@@ -1585,15 +1676,22 @@ impl Pane {
 
     // ---- Rendering ----
 
-    fn key_context(&self, window: &Window) -> KeyContext {
+    fn key_context(&self, window: &Window, cx: &App) -> KeyContext {
         let mut context = KeyContext::default();
         context.add("Pane");
         // The find bar has keys of its own while it is in use.
         if self.focus.is_focused(window) {
             context.add(if self.session.at_prompt() { "Editor" } else { "Program" });
+            // The shell's own prompt, where Rain suggests and completes too.
+            if self.session.line().is_some() {
+                context.add("Line");
+            }
         }
         if self.menu.is_some() {
             context.add("Menu");
+        }
+        if !cx.global::<Settings>().config.terminal.option_as_alt {
+            context.add("OptionTypes");
         }
         context
     }
@@ -1813,6 +1911,32 @@ impl Pane {
             )
     }
 
+    /// Whether nothing is in the pane but the place to type.
+    pub fn is_empty(&mut self) -> bool {
+        if !self.session.is_standard() {
+            // Startup output stays hidden unless there is something to read.
+            return self.shows_editor()
+                && self.blocks.placed.is_empty()
+                && self.session.blocks().iter().all(|block| block.is_startup());
+        }
+        // Prompts can take a few lines.
+        const PROMPT: usize = 3;
+        self.session.current_command().is_none()
+            && self.session.running_mut().is_some_and(|block| {
+                let screen = &mut block.screen;
+                !screen.is_alternate() && screen.scrollback_rows() == 0 && screen.content_rows(true) <= PROMPT
+            })
+    }
+
+    /// The tips are for a first look, not for every new pane.
+    pub fn shows_tips(&mut self) -> bool {
+        self.previous.is_none()
+            && !self.session.is_standard()
+            && !self.split
+            && self.menu.is_none()
+            && self.is_empty()
+    }
+
     fn render_welcome(&self, cx: &App) -> impl IntoElement + use<> {
         let settings = cx.global::<Settings>();
         let ui = settings.ui;
@@ -1830,6 +1954,10 @@ impl Pane {
             .flex_col()
             .items_center()
             .justify_center()
+            // Below the watermark, if there is one.
+            .when_some(watermark::height(self.blocks.bounds, true), |tips, height| {
+                tips.pt(px(height + watermark::TIPS - 95.0))
+            })
             .text_size(px(13.0))
             .text_color(hsla(ui.muted))
             .child(
@@ -1847,12 +1975,8 @@ impl Pane {
 
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.drop_textures(window);
         let editing = self.shows_editor();
-        // Startup output stays hidden unless there is something to read.
-        let quiet = self.blocks.placed.is_empty() && self.session.blocks().iter().all(|b| b.is_startup());
-        // The tips are for a first look, not for every new pane.
-        let empty = editing && quiet && self.menu.is_none() && !self.split;
+        let tips = self.shows_tips();
         let measure = {
             let (pane, clicked) = (cx.entity(), cx.entity());
             canvas(
@@ -1875,8 +1999,12 @@ impl Render for Pane {
             .relative()
             .flex()
             .flex_col()
-            .key_context(self.key_context(window))
+            .key_context(self.key_context(window, cx))
             .track_focus(&self.focus)
+            .drag_over::<ExternalPaths>(|pane, _, _, cx| {
+                pane.bg(hsla(cx.global::<Settings>().ui.accent).opacity(0.12))
+            })
+            .on_drop(cx.listener(Self::dropped))
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(Self::tab))
             .on_action(cx.listener(Self::tab_back))
@@ -1899,34 +2027,76 @@ impl Render for Pane {
             .on_action(cx.listener(Self::open_find))
             .on_action(cx.listener(|p, _: &FindOlder, _, cx| p.go_to_match(true, cx)))
             .on_action(cx.listener(|p, _: &FindNewer, _, cx| p.go_to_match(false, cx)))
-            .on_action(cx.listener(|p, _: &MoveLeft, _, cx| p.go(Motion::Left, false, cx)))
-            .on_action(cx.listener(|p, _: &MoveWordLeft, _, cx| p.go(Motion::WordLeft, false, cx)))
-            .on_action(cx.listener(|p, _: &MoveLineStart, _, cx| p.go(Motion::LineStart, false, cx)))
-            .on_action(cx.listener(|p, _: &MoveToStart, _, cx| p.go(Motion::Start, false, cx)))
-            .on_action(cx.listener(|p, _: &MoveToEnd, _, cx| p.go(Motion::End, false, cx)))
-            .on_action(cx.listener(|p, _: &SelectLeft, _, cx| p.go(Motion::Left, true, cx)))
-            .on_action(cx.listener(|p, _: &SelectRight, _, cx| p.go(Motion::Right, true, cx)))
-            .on_action(cx.listener(|p, _: &SelectWordLeft, _, cx| p.go(Motion::WordLeft, true, cx)))
-            .on_action(cx.listener(|p, _: &SelectWordRight, _, cx| p.go(Motion::WordRight, true, cx)))
-            .on_action(cx.listener(|p, _: &SelectLineStart, _, cx| p.go(Motion::LineStart, true, cx)))
-            .on_action(cx.listener(|p, _: &SelectLineEnd, _, cx| p.go(Motion::LineEnd, true, cx)))
-            .on_action(cx.listener(|p, _: &DeleteLeft, _, cx| p.remove(Motion::Left, cx)))
-            .on_action(cx.listener(|p, _: &DeleteRight, _, cx| p.remove(Motion::Right, cx)))
-            .on_action(cx.listener(|p, _: &DeleteWordLeft, _, cx| p.remove(Motion::WordLeft, cx)))
-            .on_action(cx.listener(|p, _: &DeleteWordRight, _, cx| p.remove(Motion::WordRight, cx)))
-            .on_action(cx.listener(|p, _: &DeleteToLineStart, _, cx| p.remove(Motion::LineStart, cx)))
-            .on_action(cx.listener(|p, _: &DeleteToLineEnd, _, cx| p.remove(Motion::LineEnd, cx)))
+            .on_action(
+                cx.listener(|p, _: &MoveLeft, _, cx| p.in_editor(cx, |p, cx| p.go(Motion::Left, false, cx))),
+            )
+            .on_action(cx.listener(|p, _: &MoveWordLeft, _, cx| {
+                p.in_editor(cx, |p, cx| p.go(Motion::WordLeft, false, cx))
+            }))
+            .on_action(cx.listener(|p, _: &MoveLineStart, _, cx| {
+                p.in_editor(cx, |p, cx| p.go(Motion::LineStart, false, cx))
+            }))
+            .on_action(cx.listener(|p, _: &MoveToStart, _, cx| {
+                p.in_editor(cx, |p, cx| p.go(Motion::Start, false, cx))
+            }))
+            .on_action(
+                cx.listener(|p, _: &MoveToEnd, _, cx| p.in_editor(cx, |p, cx| p.go(Motion::End, false, cx))),
+            )
+            .on_action(
+                cx.listener(|p, _: &SelectLeft, _, cx| p.in_editor(cx, |p, cx| p.go(Motion::Left, true, cx))),
+            )
+            .on_action(
+                cx.listener(|p, _: &SelectRight, _, cx| {
+                    p.in_editor(cx, |p, cx| p.go(Motion::Right, true, cx))
+                }),
+            )
+            .on_action(cx.listener(|p, _: &SelectWordLeft, _, cx| {
+                p.in_editor(cx, |p, cx| p.go(Motion::WordLeft, true, cx))
+            }))
+            .on_action(cx.listener(|p, _: &SelectWordRight, _, cx| {
+                p.in_editor(cx, |p, cx| p.go(Motion::WordRight, true, cx))
+            }))
+            .on_action(cx.listener(|p, _: &SelectLineStart, _, cx| {
+                p.in_editor(cx, |p, cx| p.go(Motion::LineStart, true, cx))
+            }))
+            .on_action(cx.listener(|p, _: &SelectLineEnd, _, cx| {
+                p.in_editor(cx, |p, cx| p.go(Motion::LineEnd, true, cx))
+            }))
+            .on_action(
+                cx.listener(|p, _: &DeleteLeft, _, cx| p.in_editor(cx, |p, cx| p.remove(Motion::Left, cx))),
+            )
+            .on_action(
+                cx.listener(|p, _: &DeleteRight, _, cx| p.in_editor(cx, |p, cx| p.remove(Motion::Right, cx))),
+            )
+            .on_action(cx.listener(|p, _: &DeleteWordLeft, _, cx| {
+                p.in_editor(cx, |p, cx| p.remove(Motion::WordLeft, cx))
+            }))
+            .on_action(cx.listener(|p, _: &DeleteWordRight, _, cx| {
+                p.in_editor(cx, |p, cx| p.remove(Motion::WordRight, cx))
+            }))
+            .on_action(cx.listener(|p, _: &DeleteToLineStart, _, cx| {
+                p.in_editor(cx, |p, cx| p.remove(Motion::LineStart, cx))
+            }))
+            .on_action(cx.listener(|p, _: &DeleteToLineEnd, _, cx| {
+                p.in_editor(cx, |p, cx| p.remove(Motion::LineEnd, cx))
+            }))
             .on_action(cx.listener(|p, _: &Yank, _, cx| {
-                p.editor.yank();
-                p.edited(cx);
+                p.in_editor(cx, |p, cx| {
+                    p.editor.yank();
+                    p.edited(cx);
+                });
             }))
             .on_action(cx.listener(|p, _: &Undo, _, cx| {
-                p.editor.undo();
-                p.edited(cx);
+                p.in_editor(cx, |p, cx| {
+                    p.editor.undo();
+                    p.edited(cx);
+                });
             }))
             .on_action(cx.listener(|p, _: &Redo, _, cx| {
-                p.editor.redo();
-                p.edited(cx);
+                p.in_editor(cx, |p, cx| {
+                    p.editor.redo();
+                    p.edited(cx);
+                });
             }))
             .on_action(cx.listener(|p, _: &SelectOlderBlock, _, cx| p.select_block(true, cx)))
             .on_action(cx.listener(|p, _: &SelectNewerBlock, _, cx| p.select_block(false, cx)))
@@ -1944,7 +2114,7 @@ impl Render for Pane {
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
                     .on_scroll(cx.listener(Self::wheel))
                     .child(BlocksElement { pane: cx.entity() })
-                    .when(empty, |area| area.child(self.render_welcome(cx))),
+                    .when(tips, |area| area.child(self.render_welcome(cx))),
             )
             .when(editing, |pane| pane.child(self.render_input(window, cx)))
             .children(self.render_menu(window, cx))

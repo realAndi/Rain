@@ -3,6 +3,7 @@
 mod actions;
 mod activity;
 mod blocks;
+mod closing;
 #[cfg(feature = "driver")]
 mod driver;
 mod editor;
@@ -11,28 +12,36 @@ mod find;
 mod fonts;
 mod glass;
 mod input;
+mod memory;
 mod paint;
 mod palette;
 mod pane;
 mod placement;
+mod reopen;
+mod secure;
 mod settings;
 mod settings_tab;
 mod splits;
 mod sprites;
 mod strip;
 mod text_input;
+mod watermark;
 mod workspace;
 
 use gpui::{
-    Action, App, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, point,
-    prelude::*, px, size,
+    Action, App, Bounds, KeyBinding, Menu, MenuItem, Task, TitlebarOptions, WindowBounds, WindowHandle,
+    WindowOptions, point, prelude::*, px, size,
 };
 
 use rain_theme::config::InputMode;
 
 use actions::*;
+use reopen::SavedWindow;
 use settings::Settings;
 use workspace::Workspace;
+
+#[global_allocator]
+static ALLOCATOR: memory::Allocator = memory::Allocator;
 
 /// What the command palette and the menus offer.
 pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
@@ -114,6 +123,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-c", Copy, None),
         KeyBinding::new("cmd-v", Paste, None),
+        KeyBinding::new("cmd-a", SelectAll, Some("Pane")),
         KeyBinding::new("cmd-up", SelectOlderBlock, Some("Pane")),
         KeyBinding::new("cmd-down", SelectNewerBlock, Some("Pane")),
         KeyBinding::new("shift-pageup", PageUp, Some("Pane")),
@@ -147,6 +157,25 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, palette),
         KeyBinding::new("ctrl-c", Dismiss, palette),
     ];
+    // The shell's own prompt. All other keys there are the shell's.
+    let line = Some("Line");
+    let line_menu = Some("Line && Menu");
+    keys.extend([
+        KeyBinding::new("tab", Complete, line),
+        KeyBinding::new("ctrl-space", OpenMenu, line),
+        KeyBinding::new("right", MoveRight, line),
+        KeyBinding::new("ctrl-f", MoveRight, line),
+        KeyBinding::new("ctrl-e", MoveLineEnd, line),
+        KeyBinding::new("alt-right", MoveWordRight, line),
+        KeyBinding::new("alt-f", MoveWordRight, Some("Line && !OptionTypes")),
+        KeyBinding::new("shift-tab", CompleteBack, line_menu),
+        KeyBinding::new("up", MoveUp, line_menu),
+        KeyBinding::new("down", MoveDown, line_menu),
+        KeyBinding::new("ctrl-p", MoveUp, line_menu),
+        KeyBinding::new("ctrl-n", MoveDown, line_menu),
+        KeyBinding::new("enter", Submit, line_menu),
+        KeyBinding::new("escape", Cancel, line_menu),
+    ]);
     let settings = Some("Settings");
     let settings_field = Some("Settings > Field");
     keys.extend([
@@ -203,7 +232,10 @@ pub fn bind_keys(cx: &mut App) {
 
     let mut problems = Vec::new();
     for (key, name) in cx.global::<Settings>().config.keys.clone() {
-        let action = match cx.build_action(&name, None) {
+        // Rain leaves the key alone, so the shell or the program gets it.
+        let none = name.eq_ignore_ascii_case("none");
+        let action = match if none { Ok(gpui::NoAction.boxed_clone()) } else { cx.build_action(&name, None) }
+        {
             Ok(action) => action,
             Err(_) => {
                 problems.push(format!("[keys] {key}: there is no action called {name:?}"));
@@ -270,7 +302,8 @@ fn set_menus(cx: &App) {
     ]);
 }
 
-fn open_window(cx: &mut App) {
+/// Opens a window, with the tabs it had before if there are any.
+fn open_window(saved: Option<SavedWindow>, cx: &mut App) -> Task<anyhow::Result<WindowHandle<Workspace>>> {
     let settings = cx.global::<Settings>();
     let config = &settings.config;
     // JetBrains Mono is 0.6 em wide, and close to most others.
@@ -279,10 +312,11 @@ fn open_window(cx: &mut App) {
     let rail = if config.input.mode == InputMode::Bar { blocks::RAIL } else { 0.0 };
     let width = f32::from(config.window.columns) * cell + config.window.padding * 2.0 + rail;
     let height = f32::from(config.window.rows) * line + workspace::TITLE_BAR;
-    let (bounds, display_id) = match placement::load(cx) {
-        Some((bounds, display)) => (bounds, Some(display)),
-        None => (Bounds::centered(None, size(px(width), px(height)), cx), None),
-    };
+    let (bounds, display_id) =
+        match placement::load(saved.as_ref().and_then(|saved| saved.place.as_deref()), cx) {
+            Some((bounds, display)) => (bounds, Some(display)),
+            None => (Bounds::centered(None, size(px(width), px(height)), cx), None),
+        };
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id,
@@ -298,31 +332,52 @@ fn open_window(cx: &mut App) {
     };
     #[cfg(feature = "driver")]
     let options = driver::hidden(options);
-    let window = cx.open_window(options, |window, cx| cx.new(|cx| Workspace::new(window, cx)));
+    cx.open_window(options, |window, cx| cx.new(|cx| Workspace::new(saved, window, cx)))
+}
+
+/// Opens what was open when Rain last quit, or one new window.
+fn open_first_windows(cx: &mut App) {
+    let mut saved = reopen::load(cx);
+    let front = saved.pop();
+    for window in saved {
+        open_window(Some(window), cx).detach_and_log_err(cx);
+    }
+    let front = open_window(front, cx);
     #[cfg(feature = "driver")]
-    driver::run(window, cx);
+    driver::run(front, cx);
     #[cfg(not(feature = "driver"))]
-    window.detach_and_log_err(cx);
+    front.detach_and_log_err(cx);
 }
 
 fn main() {
     env_logger::init();
+    closing::guard_quit();
     gpui_platform::application().run(|cx: &mut App| {
         let settings = Settings::load(cx);
         fonts::load(&settings.paths.cache, cx);
         cx.set_global(settings);
         bind_keys(cx);
+        closing::started(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_action(|_: &NewWindow, cx| open_window(cx));
+        cx.on_action(|_: &NewWindow, cx| open_window(None, cx).detach_and_log_err(cx));
         set_menus(cx);
         settings::watch(cx);
-        cx.on_window_closed(|cx, _| {
+        cx.on_window_closed(|cx, id| {
             if cx.windows().is_empty() {
+                // This quits Rain, so the window's tabs come back next time.
                 cx.quit();
+            } else {
+                reopen::forget(id, cx);
             }
         })
         .detach();
-        open_window(cx);
+        cx.on_app_quit(|cx| {
+            secure::stop();
+            reopen::save(cx);
+            async {}
+        })
+        .detach();
+        open_first_windows(cx);
         if cfg!(not(feature = "driver")) {
             cx.activate(true);
         }

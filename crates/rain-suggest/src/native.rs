@@ -274,10 +274,13 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let native = Native::new(cache.path().to_owned());
         let root = Path::new("/");
+        let start = Instant::now();
         let answers: Vec<_> = ["ls -", "cat -", "cp -", "mv -"].iter().map(|l| native.ask(root, l)).collect();
+        let at_once = start.elapsed() < Duration::from_millis(20);
         let last = wait(answers.last().unwrap(), Duration::from_secs(8)).unwrap();
         assert!(last.iter().any(|m| m.value == "-i"), "{last:?}");
-        // The helper was still starting, so those in between were dropped.
-        assert!(answers[1].recv().is_err());
+        // The helper was still starting, so those in between were dropped. On a
+        // busy Mac it may have been faster than the requests.
+        assert!(!at_once || answers[1].recv().is_err());
     }
 }

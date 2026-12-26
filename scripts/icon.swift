@@ -1,5 +1,9 @@
-// Draws Rain's icon: one lit drop on wet slate. Usage: swift icon.swift out.png
+// Draws Rain's icon: one lit drop on wet slate, with a prompt in it.
+// Usage: swift icon.swift out.png [small]
 import AppKit
+
+/// For 32 points and less: a larger drop and prompt, and no rain behind them.
+let small = CommandLine.arguments.count > 2
 
 let size = 1024.0
 let space = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -51,7 +55,7 @@ context.saveGState()
 context.addPath(tile)
 context.clip()
 // Rain further away.
-for (x, y, length, alpha) in [
+for (x, y, length, alpha) in small ? [] : [
     (236.0, 640.0, 150.0, 0.20), (330, 300, 110, 0.15), (742, 700, 130, 0.20), (806, 420, 160, 0.16),
     (690, 210, 90, 0.14), (250, 820, 80, 0.12), (420, 830, 90, 0.14), (610, 850, 70, 0.12),
 ] {
@@ -67,7 +71,24 @@ let glow = CGGradient(
 context.drawRadialGradient(
     glow, startCenter: CGPoint(x: 512, y: 440), startRadius: 0, endCenter: CGPoint(x: 512, y: 440), endRadius: 400,
     options: [])
-fill(drop(x: 512, bottom: 262, height: 500), 0xf6d79a, 0xd79a45)
+let (bottom, height) = small ? (178.0, 690.0) : (232.0, 560.0)
+fill(drop(x: 512, bottom: bottom, height: height), 0xf6d79a, 0xd79a45)
+
+// The prompt, in the middle of the round part.
+let unit = height * 0.33 / 100
+func inDrop(_ x: Double, _ y: Double) -> CGPoint {
+    CGPoint(x: 512 + x * unit, y: bottom + (100 + y) * unit)
+}
+context.setStrokeColor(color(0x1a1408))
+context.setLineWidth((small ? 21 : 16) * unit)
+context.setLineCap(.round)
+context.setLineJoin(.round)
+context.move(to: inDrop(-48, 34))
+context.addLine(to: inDrop(-12, 2))
+context.addLine(to: inDrop(-48, -30))
+context.move(to: inDrop(8, -32))
+context.addLine(to: inDrop(50, -32))
+context.strokePath()
 context.restoreGState()
 
 let image = NSBitmapImageRep(cgImage: context.makeImage()!)

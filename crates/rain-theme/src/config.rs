@@ -54,6 +54,8 @@ pub struct Window {
     pub padding: f32,
     pub columns: u16,
     pub rows: u16,
+    pub restore_tabs: bool,
+    pub confirm_close: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -109,6 +111,7 @@ pub struct Terminal {
     pub cursor: CursorShape,
     pub cursor_blink: bool,
     pub option_as_alt: bool,
+    pub secure_input: bool,
     pub scrollback_lines: usize,
     pub max_blocks: usize,
     pub copy_on_select: bool,
@@ -136,7 +139,16 @@ impl Default for Font {
 
 impl Default for Window {
     fn default() -> Self {
-        Self { opacity: 0.85, blur: true, glass: true, padding: 14.0, columns: 110, rows: 34 }
+        Self {
+            opacity: 0.85,
+            blur: true,
+            glass: true,
+            padding: 14.0,
+            columns: 110,
+            rows: 34,
+            restore_tabs: true,
+            confirm_close: true,
+        }
     }
 }
 
@@ -161,6 +173,7 @@ impl Default for Terminal {
             cursor: CursorShape::Bar,
             cursor_blink: true,
             option_as_alt: true,
+            secure_input: true,
             scrollback_lines: 10_000,
             max_blocks: 500,
             copy_on_select: false,

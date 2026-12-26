@@ -36,7 +36,7 @@ impl Placement {
     fn write(&self) -> String {
         let Bounds { origin, size } = self.bounds;
         let [x, y, width, height] = [origin.x, origin.y, size.width, size.height].map(f32::from);
-        format!("{} {} {x} {y} {width} {height} {}\n", self.columns, self.rows, self.display)
+        format!("{} {} {x} {y} {width} {height} {}", self.columns, self.rows, self.display)
     }
 }
 
@@ -53,9 +53,13 @@ fn fit(window: Bounds<Pixels>, area: Bounds<Pixels>) -> Bounds<Pixels> {
     Bounds::new(point(x, y), size)
 }
 
-/// Where to open a window, if one was moved or resized before.
-pub fn load(cx: &App) -> Option<(Bounds<Pixels>, DisplayId)> {
-    let placement = Placement::parse(&fs::read_to_string(file(cx)).ok()?)?;
+/// Where to open a window: at a place it had before, or else near the one that
+/// was last moved or resized.
+pub fn load(place: Option<&str>, cx: &App) -> Option<(Bounds<Pixels>, DisplayId)> {
+    let placement = match place {
+        Some(place) => Placement::parse(place)?,
+        None => Placement::parse(&fs::read_to_string(file(cx)).ok()?)?,
+    };
     let config = &cx.global::<Settings>().config.window;
     if (placement.columns, placement.rows) != (config.columns, config.rows) {
         return None;
@@ -73,27 +77,32 @@ pub fn load(cx: &App) -> Option<(Bounds<Pixels>, DisplayId)> {
             display
         }
     };
-    if !cx.windows().is_empty() {
+    if place.is_none() && !cx.windows().is_empty() {
         bounds.origin += point(px(STEP), px(STEP));
     }
     Some((fit(bounds, display.visible_bounds()), display.id()))
 }
 
-pub fn save(window: &Window, cx: &App) -> Result<()> {
-    let Some(display) = window.display(cx) else { return Ok(()) };
+/// A window's size and place, in the form that `load` takes.
+pub fn of(window: &Window, cx: &App) -> Option<String> {
     let config = &cx.global::<Settings>().config.window;
     let placement = Placement {
         columns: config.columns,
         rows: config.rows,
         // In full screen, this is the size to go back to.
         bounds: window.window_bounds().get_bounds(),
-        display: display.uuid()?.to_string(),
+        display: window.display(cx)?.uuid().ok()?.to_string(),
     };
+    Some(placement.write())
+}
+
+/// Remembers a place for windows that have none of their own.
+pub fn save(place: &str, cx: &App) -> Result<()> {
     let file = file(cx);
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)?;
     }
-    Ok(fs::write(file, placement.write())?)
+    Ok(fs::write(file, format!("{place}\n"))?)
 }
 
 #[cfg(test)]

@@ -94,6 +94,9 @@ pub fn command(
     let resources = resources()?;
     let mut command = CommandBuilder::new(shell);
     command.cwd(cwd);
+    // Tells the shell the name of a directory that is a symbolic link. Shells
+    // ignore this if it isn't where they are.
+    command.env("PWD", cwd);
     match Shell::of(shell) {
         Shell::Zsh => {
             command.arg("-l");

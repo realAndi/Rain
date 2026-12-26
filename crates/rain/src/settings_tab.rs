@@ -157,6 +157,8 @@ const LINES: &[Line] = &[
         "Starting width in characters, until you resize the window"
     ),
     number!(window.rows, config::ROWS, 1.0, "Rows", "Starting height in lines, until you resize the window"),
+    toggle!(window.restore_tabs, "Reopen tabs", "Start with the tabs, splits and directories from last time"),
+    toggle!(window.confirm_close, "Ask before closing", "If something is still running"),
     Line::Heading("Typing"),
     choice!(
         input.mode,
@@ -188,6 +190,11 @@ const LINES: &[Line] = &[
     toggle!(terminal.cursor_blink, "Blinking cursor", ""),
     toggle!(terminal.copy_on_select, "Copy on select", "Copy text as soon as you select it"),
     toggle!(terminal.option_as_alt, "Option key as Alt", "Programs see Alt instead of characters like å"),
+    toggle!(
+        terminal.secure_input,
+        "Protect passwords",
+        "Other apps can't read the keyboard while a program asks for one"
+    ),
     Line::Setting(Setting {
         keys: &["terminal", "shell"],
         label: "Shell",
@@ -200,13 +207,6 @@ const LINES: &[Line] = &[
         1000.0,
         "Lines kept",
         "In each tab or split. The oldest go first"
-    ),
-    number!(
-        terminal.max_blocks,
-        config::MAX_BLOCKS,
-        100.0,
-        "Commands kept",
-        "At most this many, if the lines allow it"
     ),
     Line::Heading("More"),
     Line::Setting(Setting {
@@ -1028,7 +1028,8 @@ mod tests {
             }
             let Some((name, _)) = line.trim_start_matches("# ").split_once(" = ") else { continue };
             let is_name = name.chars().all(|c| c.is_ascii_lowercase() || c == '_');
-            if is_name && !matches!(section, "" | "env" | "keys") {
+            // The number of lines is limited too, and one limit is enough here.
+            if is_name && name != "max_blocks" && !matches!(section, "" | "env" | "keys") {
                 assert!(settings().any(|s| s.keys == [section, name]), "{section}.{name} is missing");
             }
         }

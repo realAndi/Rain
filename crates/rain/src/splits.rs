@@ -1,8 +1,11 @@
 //! The arrangement of panes in a tab: rows and columns, nested as needed.
-//! Generic over what a pane is, so it can be tested without a window.
+//! Generic over what a pane is, so it can be tested without a window, and
+//! saved with a directory for each pane.
+
+use serde::{Deserialize, Serialize};
 
 /// Which way a split divides its space.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Axis {
     /// Side by side.
     Horizontal,
@@ -76,7 +79,7 @@ pub struct Divider {
     pub at: f32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum Node<T> {
     Leaf(T),
     /// Children with their shares, which add up to 1. Never fewer than two,
@@ -84,7 +87,7 @@ enum Node<T> {
     Split(Axis, Vec<(f32, Self)>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Splits<T> {
     root: Node<T>,
 }
@@ -95,6 +98,35 @@ const SMALLEST: f32 = 0.08;
 impl<T: Clone + PartialEq> Splits<T> {
     pub fn new(pane: T) -> Self {
         Self { root: Node::Leaf(pane) }
+    }
+
+    /// The same arrangement of something else, made in reading order. `None`
+    /// if there is nothing for one of the panes.
+    pub fn try_map<U>(&self, mut with: impl FnMut(&T) -> Option<U>) -> Option<Splits<U>> {
+        fn walk<T, U>(node: &Node<T>, with: &mut impl FnMut(&T) -> Option<U>) -> Option<Node<U>> {
+            Some(match node {
+                Node::Leaf(pane) => Node::Leaf(with(pane)?),
+                Node::Split(axis, children) => {
+                    let children = children.iter().map(|(share, child)| Some((*share, walk(child, with)?)));
+                    Node::Split(*axis, children.collect::<Option<_>>()?)
+                }
+            })
+        }
+        Some(Splits { root: walk(&self.root, &mut with)? })
+    }
+
+    /// Whether this is something the other functions could have made. What was
+    /// read from a file may not be.
+    pub fn is_sound(&self) -> bool {
+        fn walk<T>(node: &Node<T>, outer: Option<Axis>) -> bool {
+            let Node::Split(axis, children) = node else { return true };
+            let total: f32 = children.iter().map(|(share, _)| share).sum();
+            children.len() > 1
+                && outer != Some(*axis)
+                && (total - 1.0).abs() < 0.01
+                && children.iter().all(|(share, child)| *share > 0.0 && walk(child, Some(*axis)))
+        }
+        walk(&self.root, None)
     }
 
     /// Every pane and its area, in reading order.
@@ -330,6 +362,32 @@ mod tests {
         row.split(&'a', 'c', Horizontal);
         assert_eq!(areas(&row), [('a', [0, 0, 25, 100]), ('c', [25, 0, 25, 100]), ('b', [50, 0, 50, 100])]);
         assert_eq!(row.dividers().len(), 2, "one split with three children, not nested ones");
+    }
+
+    #[test]
+    fn arrangements_carry_over_to_other_panes() {
+        let mut splits = three();
+        splits.resize(&'a', Right, 0.1);
+        let numbers = splits.try_map(|pane| Some(u32::from(*pane))).unwrap();
+        assert_eq!(numbers.panes().iter().map(|(pane, _)| *pane).collect::<Vec<_>>(), [97, 98, 99]);
+        assert_eq!(numbers.try_map(|pane| char::from_u32(*pane)), Some(splits.clone()));
+        assert_eq!(splits.try_map(|pane| (*pane != 'c').then_some(())), None);
+    }
+
+    #[test]
+    fn notices_arrangements_that_make_no_sense() {
+        assert!(Splits::new('a').is_sound() && three().is_sound());
+        let split = |axis, children| Node::Split(axis, children);
+        for root in [
+            split(Horizontal, vec![]),
+            split(Horizontal, vec![(1.0, Node::Leaf('a'))]),
+            split(Horizontal, vec![(0.5, Node::Leaf('a')), (0.9, Node::Leaf('b'))]),
+            split(Horizontal, vec![(1.5, Node::Leaf('a')), (-0.5, Node::Leaf('b'))]),
+            split(Horizontal, vec![(f32::NAN, Node::Leaf('a')), (0.5, Node::Leaf('b'))]),
+            split(Vertical, vec![(0.5, Node::Leaf('a')), (0.5, split(Vertical, vec![]))]),
+        ] {
+            assert!(!Splits { root }.is_sound());
+        }
     }
 
     #[test]
