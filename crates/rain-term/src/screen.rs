@@ -302,9 +302,24 @@ pub struct Screen {
     state: State,
     size: Size,
     colors: Colors,
-    scrollback_bytes: usize,
+    scrollback_lines: usize,
     used_rows: Option<usize>,
     version: u64,
+    dropped: usize,
+}
+
+/// Cells in one of the engine's pages, which it drops as a whole. Measured
+/// with libghostty-vt 1.1.
+const PAGE_CELLS: usize = 48_000;
+
+/// Sets how many rows are kept, at the least, after they scroll off the top.
+fn limit(terminal: &mut Terminal<'static>, lines: usize, cols: u16) -> Result<()> {
+    // At its limit, the engine drops a page and is that much below it.
+    let lines = if lines == 0 { 0 } else { lines + PAGE_CELLS / usize::from(cols.max(1)) + 1 };
+    // The widest rows take about half of this, so the bytes never count first.
+    terminal.set_scrollback_max_bytes(Some(lines.saturating_mul(8 * 1024)))?;
+    terminal.set_scrollback_max_lines(Some(lines))?;
+    Ok(())
 }
 
 fn install_png_decoder() {
@@ -322,9 +337,9 @@ impl Live {
         mut terminal: Terminal<'static>,
         size: Size,
         colors: &Colors,
-        scrollback_bytes: usize,
+        scrollback_lines: usize,
     ) -> Result<Self> {
-        terminal.set_scrollback_max_bytes(Some(scrollback_bytes))?;
+        limit(&mut terminal, scrollback_lines, size.cols)?;
         terminal.set_terminfo_name(Some(TERMINFO_NAME.as_bytes()))?;
         terminal.set_kitty_image_storage_limit(Some(IMAGE_BYTES))?;
         terminal.set_kitty_apc_max_bytes(Some(128 * 1024 * 1024))?;
@@ -503,21 +518,22 @@ impl Live {
 }
 
 impl Screen {
-    pub fn new(size: Size, colors: &Colors, scrollback_bytes: usize) -> Result<Self> {
+    pub fn new(size: Size, colors: &Colors, scrollback_lines: usize) -> Result<Self> {
         install_png_decoder();
         let mut terminal = Terminal::new(size.cols, size.rows)?;
         terminal.resize(size.cols, size.rows, size.cell_width, size.cell_height)?;
         terminal.set_mode(Mode::GRAPHEME_CLUSTER, true)?;
-        let mut live = Live::new(terminal, size, colors, scrollback_bytes)?;
+        let mut live = Live::new(terminal, size, colors, scrollback_lines)?;
         // The default cursor only takes effect with a reset.
         live.terminal.vt_write(b"\x1b[0 q");
         Ok(Self {
             state: State::Awake(Box::new(live)),
             size,
             colors: colors.clone(),
-            scrollback_bytes,
+            scrollback_lines,
             used_rows: None,
             version: 0,
+            dropped: 0,
         })
     }
 
@@ -539,7 +555,7 @@ impl Screen {
     }
 
     fn wake(&self, packed: &[u8]) -> Result<Live> {
-        Live::new(unpack(packed)?, self.size, &self.colors, self.scrollback_bytes)
+        Live::new(unpack(packed)?, self.size, &self.colors, self.scrollback_lines)
     }
 
     fn live(&mut self) -> &mut Live {
@@ -547,7 +563,7 @@ impl Screen {
             let live = self.wake(packed).or_else(|error| {
                 log::error!("a block's output was lost: {error:#}");
                 let terminal = Terminal::new(self.size.cols, self.size.rows)?;
-                Live::new(terminal, self.size, &self.colors, self.scrollback_bytes)
+                Live::new(terminal, self.size, &self.colors, self.scrollback_lines)
             });
             self.state = State::Awake(Box::new(live.expect("an empty terminal can be made")));
         }
@@ -578,9 +594,44 @@ impl Screen {
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
-        self.live().terminal.vt_write(bytes);
+        self.change(|terminal| terminal.vt_write(bytes));
+    }
+
+    pub fn set_scrollback_lines(&mut self, lines: usize) -> Result<()> {
+        if self.scrollback_lines == lines {
+            return Ok(());
+        }
+        self.scrollback_lines = lines;
+        let (mut result, cols) = (Ok(()), self.size.cols);
+        self.change(|terminal| result = limit(terminal, lines, cols));
+        result
+    }
+
+    /// Changes the terminal and counts the rows that are dropped at the top.
+    fn change(&mut self, act: impl FnOnce(&mut Terminal<'static>)) {
+        let live = self.live();
+        let row = live.scrollback_rows() + usize::from(live.terminal.cursor_y().unwrap_or(0));
+        // The row with the cursor moves up by as many.
+        let followed = (live.scrollback_rows() > 0)
+            .then(|| {
+                let y = u32::from(live.terminal.cursor_y().ok()?);
+                live.terminal.track_grid_ref(Point::Active(Coordinate { x: 0, y })).ok()
+            })
+            .flatten();
+        act(&mut live.terminal);
+        if let Some(followed) = followed {
+            let now = followed.point(libghostty_vt::point::Space::Screen).ok().flatten();
+            // Without an answer, it was dropped along with all above it.
+            self.dropped += now.map_or(row + 1, |now| row.saturating_sub(now.y as usize));
+        }
         self.used_rows = None;
         self.version += 1;
+    }
+
+    /// Rows dropped from the top so far. Positions from before a row was
+    /// dropped are too high by one.
+    pub fn dropped(&self) -> usize {
+        self.dropped
     }
 
     /// Bytes the terminal wants to send back to the program.
@@ -606,10 +657,12 @@ impl Screen {
             // Wake at the old size, which is what the snapshot has.
             self.live();
             self.size = size;
+            let lines = self.scrollback_lines;
             let live = self.live();
             live.handler().size = Some(size);
             live.cache.clear();
             live.terminal.resize(size.cols, size.rows, size.cell_width, size.cell_height)?;
+            limit(&mut live.terminal, lines, size.cols)?;
             self.used_rows = None;
             self.version += 1;
         }
@@ -1192,6 +1245,33 @@ pub(crate) mod tests {
         screen.resize(Size { cols: 40, ..SIZE }).unwrap();
         assert_ne!(screen.version(), before, "positions from before are out of date");
         assert_eq!(screen.find("needle").unwrap()[0].0, Position { row: 0, col: 17 });
+    }
+
+    #[test]
+    fn old_rows_are_dropped_and_counted() {
+        for (cols, lines) in [(20, 300), (80, 100), (200, 1000)] {
+            let size = Size { cols, ..SIZE };
+            let mut screen = Screen::new(size, &colors(), lines).unwrap();
+            for n in 0..12_000 {
+                screen.write(format!("line {n}\r\n").as_bytes());
+                if n > 5000 {
+                    let kept = screen.scrollback_rows();
+                    assert!((lines..lines + 5000).contains(&kept), "{cols} columns: {kept}");
+                }
+            }
+            // Counting them says where every line is now.
+            let row = 11_990 - screen.dropped();
+            assert_eq!(
+                screen.text(Position { row, col: 0 }, Position { row, col: 19 }).unwrap(),
+                "line 11990"
+            );
+            screen.set_scrollback_lines(10).unwrap();
+            let row = 11_997 - screen.dropped();
+            assert_eq!(
+                screen.text(Position { row, col: 0 }, Position { row, col: 19 }).unwrap(),
+                "line 11997"
+            );
+        }
     }
 
     #[test]

@@ -41,8 +41,8 @@ theme = "Rain"
 # cursor = "bar"              # bar, block or underline
 # cursor_blink = true
 # option_as_alt = true
-# scrollback_mb = 32          # for each command
-# max_blocks = 500
+# scrollback_lines = 10000    # kept in each tab or split. The oldest go first
+# max_blocks = 500            # commands kept in each
 # copy_on_select = false
 
 [env]

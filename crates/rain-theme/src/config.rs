@@ -21,7 +21,7 @@ pub const OPACITY: RangeInclusive<f32> = 0.1..=1.0;
 pub const PADDING: RangeInclusive<f32> = 0.0..=80.0;
 pub const COLUMNS: RangeInclusive<u16> = 20..=500;
 pub const ROWS: RangeInclusive<u16> = 6..=200;
-pub const SCROLLBACK_MB: RangeInclusive<usize> = 1..=1024;
+pub const SCROLLBACK_LINES: RangeInclusive<usize> = 100..=1_000_000;
 pub const MAX_BLOCKS: RangeInclusive<usize> = 1..=10_000;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -109,7 +109,7 @@ pub struct Terminal {
     pub cursor: CursorShape,
     pub cursor_blink: bool,
     pub option_as_alt: bool,
-    pub scrollback_mb: usize,
+    pub scrollback_lines: usize,
     pub max_blocks: usize,
     pub copy_on_select: bool,
 }
@@ -161,7 +161,7 @@ impl Default for Terminal {
             cursor: CursorShape::Bar,
             cursor_blink: true,
             option_as_alt: true,
-            scrollback_mb: 32,
+            scrollback_lines: 10_000,
             max_blocks: 500,
             copy_on_select: false,
         }
@@ -177,7 +177,7 @@ impl Config {
         config.window.padding = within(config.window.padding, PADDING);
         config.window.columns = within(config.window.columns, COLUMNS);
         config.window.rows = within(config.window.rows, ROWS);
-        config.terminal.scrollback_mb = within(config.terminal.scrollback_mb, SCROLLBACK_MB);
+        config.terminal.scrollback_lines = within(config.terminal.scrollback_lines, SCROLLBACK_LINES);
         config.terminal.max_blocks = within(config.terminal.max_blocks, MAX_BLOCKS);
         // Written by the settings tab to go back to the login shell.
         config.terminal.shell = config.terminal.shell.filter(|shell| !shell.as_os_str().is_empty());

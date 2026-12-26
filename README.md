@@ -67,6 +67,10 @@ there too, in zsh and bash. When Rain has nothing to complete, the shell gets th
 Tab. Other keys, such as `↑` and `⌃R`, are the shell's own. To switch, use "Type
 commands in" under Typing in the settings. Open tabs follow at their next prompt.
 
+**Memory** stays small because each tab or split keeps its last 10,000 lines.
+"Lines kept" under Terminal in the settings changes that. Long output is cut off
+at the top while it runs, and older commands go as a whole.
+
 The input bar can be a floating bubble or a plain strip under a line.
 
 **Windows** open with the size and place of the last one you moved or resized.

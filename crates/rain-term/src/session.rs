@@ -112,8 +112,8 @@ pub struct Options {
     pub cwd: PathBuf,
     pub size: Size,
     pub colors: Colors,
-    /// Scrollback limit of each block.
-    pub scrollback_bytes: usize,
+    /// Lines to keep in all.
+    pub scrollback_lines: usize,
     pub max_blocks: usize,
     pub environment: HashMap<String, String>,
     /// One ordinary terminal, without blocks or Rain's editor.
@@ -143,7 +143,7 @@ pub struct Session {
     token: String,
     size: Size,
     colors: Colors,
-    scrollback_bytes: usize,
+    scrollback_lines: usize,
     max_blocks: usize,
     cwd: PathBuf,
     scanner: Scanner,
@@ -173,7 +173,8 @@ pub struct Session {
     /// What is being typed at the shell's own prompt, if that is known.
     line: Option<Line>,
     /// Where the line starts, for a shell that can't tell what is on it.
-    line_start: Option<Position>,
+    /// With the number of rows the screen had dropped by then.
+    line_start: Option<(Position, usize)>,
     /// When Enter was sent, until the shell reacts to it.
     entered: Option<Instant>,
     pty: Option<Pty>,
@@ -225,7 +226,7 @@ impl Session {
             prompt: Screen::new(options.size, &options.colors, 0)?,
             size: options.size,
             colors: options.colors,
-            scrollback_bytes: options.scrollback_bytes,
+            scrollback_lines: options.scrollback_lines,
             max_blocks: options.max_blocks.max(1),
             cwd: options.cwd,
             scanner: Scanner::default(),
@@ -566,9 +567,11 @@ impl Session {
 
     /// Reads bash's line from the screen, since bash can't tell.
     fn read_line(&mut self) {
-        let Some(start) = self.line_start.filter(|_| self.standard && self.ready) else { return };
+        let Some((start, dropped)) = self.line_start.filter(|_| self.standard && self.ready) else { return };
         let Some(block) = self.blocks.last_mut() else { return };
-        let line = block.screen.typed_from(start).filter(|(text, _)| !text.contains('\n'));
+        let row = start.row.checked_sub(block.screen.dropped() - dropped);
+        let line = row.and_then(|row| block.screen.typed_from(Position { row, ..start }));
+        let line = line.filter(|(text, _)| !text.contains('\n'));
         let line = line.map(|(text, cursor)| Line { text, cursor, suggested: false });
         if line != self.line {
             self.line = line;
@@ -678,7 +681,42 @@ impl Session {
             }
         }
         self.read_line();
+        self.trim();
         Ok(())
+    }
+
+    /// Changes how much is kept, also of what is there already.
+    pub fn set_limits(&mut self, lines: usize, max_blocks: usize) -> Result<()> {
+        if (self.scrollback_lines, self.max_blocks) == (lines, max_blocks) {
+            return Ok(());
+        }
+        (self.scrollback_lines, self.max_blocks) = (lines, max_blocks.max(1));
+        if let Some(block) = self.running_mut() {
+            block.screen.set_scrollback_lines(lines)?;
+        }
+        self.trim();
+        Ok(())
+    }
+
+    /// Removes the oldest blocks once the ones after them have enough lines.
+    /// Blocks go as a whole, so none is left without its beginning.
+    fn trim(&mut self) {
+        let (mut lines, mut keep) = (0, 0);
+        for block in self.blocks.iter_mut().rev() {
+            if lines >= self.scrollback_lines || keep == self.max_blocks {
+                break;
+            }
+            // Measuring what is still being written takes too long.
+            let rows = if block.is_running() {
+                block.screen.scrollback_rows()
+            } else {
+                block.screen.content_rows(false)
+            };
+            // The command is a line too.
+            lines += rows + 1;
+            keep += 1;
+        }
+        self.blocks.drain(..self.blocks.len() - keep);
     }
 
     fn metrics(&self) -> Metrics {
@@ -718,10 +756,8 @@ impl Session {
             started: Instant::now(),
             started_at: SystemTime::now(),
             outcome: None,
-            screen: Screen::new(self.size, &self.colors, self.scrollback_bytes)?,
+            screen: Screen::new(self.size, &self.colors, self.scrollback_lines)?,
         });
-        let excess = self.blocks.len().saturating_sub(self.max_blocks);
-        self.blocks.drain(..excess);
         self.target = Target::Block;
         Ok(id)
     }
@@ -845,7 +881,8 @@ impl Session {
                 self.entered = None;
                 if self.shell == Shell::Bash {
                     // bash says this at the end of its prompt.
-                    self.line_start = Some(self.target_screen().cursor());
+                    let screen = self.target_screen();
+                    self.line_start = Some((screen.cursor(), screen.dropped()));
                 }
                 self.updates.push(Update::Ready);
                 if let Some(command) = self.queued.take() {
@@ -1014,7 +1051,7 @@ mod tests {
                 cwd: home.path().into(),
                 size: SIZE,
                 colors: colors(),
-                scrollback_bytes: 1 << 22,
+                scrollback_lines: 10_000,
                 max_blocks: 100,
                 environment: HashMap::from([
                     ("HOME".to_owned(), home.path().to_string_lossy().into_owned()),
@@ -1485,6 +1522,48 @@ mod tests {
             assert_eq!(view.images.len(), 1, "{command}");
             assert_eq!((view.images[0].width, view.images[0].height), (30, 40), "{command}");
             assert_eq!(view.images[0].pixels.bgra[..4], [0, 0, 255, 255], "{command}");
+        }
+    }
+
+    #[test]
+    fn old_lines_are_cut_off() {
+        let mut h = Harness::start("/bin/zsh", "");
+        h.session.set_limits(1000, 100).unwrap();
+        let commands = |h: &Harness| -> Vec<String> {
+            h.session.blocks.iter().map(|block| block.command.clone()).collect()
+        };
+        for command in ["seq 1 400", "seq 1 500", "seq 1 300"] {
+            h.run(command);
+        }
+        // The last two don't have a thousand lines yet.
+        assert_eq!(commands(&h), ["seq 1 400", "seq 1 500", "seq 1 300"]);
+        h.run("seq 1 450");
+        assert_eq!(commands(&h), ["seq 1 500", "seq 1 300", "seq 1 450"]);
+
+        // One long output loses its beginning, and takes the place of the rest.
+        let (text, _) = h.run("seq 1 20000");
+        assert_eq!(commands(&h), ["seq 1 20000"]);
+        let lines = text.lines().count();
+        assert!((1000..2500).contains(&lines) && text.ends_with("\n20000"), "{lines}");
+        assert_eq!(h.session.blocks[0].screen.dropped() + lines, 20000);
+
+        h.run("echo x");
+        h.session.set_limits(1000, 1).unwrap();
+        assert_eq!(commands(&h), ["echo x"]);
+    }
+
+    #[test]
+    fn a_line_is_known_after_old_ones_are_cut_off() {
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            let mut h = Harness::standard(shell, "");
+            h.enter("seq 1 5000");
+            h.session.text("echo a");
+            expect_line(&mut h, "echo a", 6);
+            assert_eq!(h.session.blocks[0].screen.dropped(), 0);
+            h.session.set_limits(100, 100).unwrap();
+            assert!(h.session.blocks[0].screen.dropped() > 3000);
+            h.session.text("b");
+            expect_line(&mut h, "echo ab", 7);
         }
     }
 

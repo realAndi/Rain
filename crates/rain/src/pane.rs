@@ -72,6 +72,18 @@ impl Selection {
     pub fn range(&self) -> (Position, Position) {
         (self.anchor.0.min(self.head.0), self.anchor.1.max(self.head.1))
     }
+
+    /// The same text after `rows` above it were dropped, if it wasn't among
+    /// them.
+    fn moved_up(self, rows: usize) -> Option<Self> {
+        let (anchor, head) = (moved_up(self.anchor, rows)?, moved_up(self.head, rows)?);
+        Some(Self { anchor, head, ..self })
+    }
+}
+
+fn moved_up((from, to): (Position, Position), rows: usize) -> Option<(Position, Position)> {
+    let up = |at: Position| Some(Position { row: at.row.checked_sub(rows)?, ..at });
+    Some((up(from)?, up(to)?))
 }
 
 struct Menu {
@@ -113,6 +125,10 @@ pub struct Pane {
     /// Distance from the newest output, in pixels.
     pub scroll: Pixels,
     pub last_total: Pixels,
+    /// Rows dropped from the top of each block, as of the last look.
+    dropped: HashMap<BlockId, usize>,
+    /// Rows dropped since the last layout.
+    pub dropped_rows: usize,
     pub reflowing: bool,
     pub blink: bool,
     /// The line at the shell's own prompt, in a standard session. The shell
@@ -186,7 +202,7 @@ impl Pane {
                 cell_height: 16,
             },
             colors: settings.terminal_colors(),
-            scrollback_bytes: config.terminal.scrollback_mb << 20,
+            scrollback_lines: config.terminal.scrollback_lines,
             max_blocks: config.terminal.max_blocks,
             environment: config.env.clone().into_iter().collect(),
             standard: config.input.mode == InputMode::Standard,
@@ -248,6 +264,11 @@ impl Pane {
             if let Err(error) = pane.session.set_standard(standard) {
                 log::error!("could not switch how commands are typed: {error:#}");
             }
+            let terminal = &cx.global::<Settings>().config.terminal;
+            if let Err(error) = pane.session.set_limits(terminal.scrollback_lines, terminal.max_blocks) {
+                log::error!("could not change how much is kept: {error:#}");
+            }
+            pane.follow_dropped_rows();
             pane.mode_changed(cx);
             pane.session.set_option_as_alt(alt);
             if let Err(error) = pane.session.set_colors(colors) {
@@ -268,6 +289,8 @@ impl Pane {
             hovered_block: None,
             scroll: px(0.0),
             last_total: px(0.0),
+            dropped: HashMap::new(),
+            dropped_rows: 0,
             reflowing: false,
             blink: true,
             line: Editor::default(),
@@ -455,12 +478,34 @@ impl Pane {
                 Update::Request(request) => self.handle_request(request, cx),
             }
         }
+        self.follow_dropped_rows();
         self.mode_changed(cx);
         self.output_changed(cx);
         let held = self.session.running_mut().is_some_and(|block| block.screen.is_held());
         if !held {
             cx.notify();
         }
+    }
+
+    /// Rows move up when old ones are dropped. Moves what points at them along.
+    fn follow_dropped_rows(&mut self) {
+        for block in self.session.blocks() {
+            let (id, now) = (block.id, block.screen.dropped());
+            let rows = now - self.dropped.get(&id).copied().unwrap_or(0);
+            if rows == 0 {
+                continue;
+            }
+            self.dropped.insert(id, now);
+            self.dropped_rows += rows;
+            if let Some(selection) = self.selection.filter(|selection| selection.block == id) {
+                self.selection = selection.moved_up(rows);
+            }
+            if let Some((_, ends, at)) = self.drag_from.filter(|(block, ..)| *block == id) {
+                self.drag_from = moved_up(ends, rows).map(|ends| (id, ends, at));
+            }
+        }
+        let blocks = self.session.blocks();
+        self.dropped.retain(|id, _| blocks.iter().any(|block| block.id == *id));
     }
 
     fn finished(&mut self, id: BlockId, cx: &mut Context<Self>) {

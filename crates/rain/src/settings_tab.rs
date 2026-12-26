@@ -195,18 +195,18 @@ const LINES: &[Line] = &[
         control: Control::Shell,
     }),
     number!(
-        terminal.scrollback_mb,
-        config::SCROLLBACK_MB,
-        8.0,
-        "Output kept",
-        "Megabytes for each command, in new tabs"
+        terminal.scrollback_lines,
+        config::SCROLLBACK_LINES,
+        1000.0,
+        "Lines kept",
+        "In each tab or split. The oldest go first"
     ),
     number!(
         terminal.max_blocks,
         config::MAX_BLOCKS,
         100.0,
         "Commands kept",
-        "Older ones are removed, in new tabs"
+        "At most this many, if the lines allow it"
     ),
     Line::Heading("More"),
     Line::Setting(Setting {
@@ -469,7 +469,7 @@ impl SettingsTab {
                         }
                     }))
                     .child(step(false, "−"))
-                    .child(div().w(px(46.0)).px(px(4.0)).children(self.fields.get(&index).cloned()))
+                    .child(div().w(px(60.0)).px(px(4.0)).children(self.fields.get(&index).cloned()))
                     .child(step(true, "+"))
                     .into_any_element()
             }

@@ -128,6 +128,7 @@ impl Pane {
             log::error!("could not resize: {error:#}");
         }
 
+        let dropped = std::mem::take(&mut self.dropped_rows);
         let mut layout = BlocksLayout {
             bounds,
             cell: metrics.cell,
@@ -138,11 +139,11 @@ impl Pane {
             ..Default::default()
         };
         if standard {
-            self.place_standard(&mut layout, padding, rows);
+            self.place_standard(&mut layout, padding, rows, dropped);
         } else if layout.fullscreen {
             self.place_fullscreen(&mut layout, rows);
         } else {
-            self.place_blocks(&mut layout, padding, metrics);
+            self.place_blocks(&mut layout, padding, metrics, dropped);
         }
         self.blocks = layout;
     }
@@ -173,8 +174,17 @@ impl Pane {
         }
     }
 
+    /// Keeps what is being read in place while output arrives below it, and
+    /// while old output is dropped above it.
+    fn keep_place(&mut self, total: Pixels, dropped: Pixels) {
+        if self.scroll > px(0.0) {
+            self.scroll += total - self.last_total + dropped;
+        }
+        self.last_total = total;
+    }
+
     /// Fits the last screenful to the pane, with the scrollback above it.
-    fn place_standard(&mut self, layout: &mut BlocksLayout, padding: Pixels, rows: u16) {
+    fn place_standard(&mut self, layout: &mut BlocksLayout, padding: Pixels, rows: u16, dropped: usize) {
         let (bounds, line) = (layout.bounds, layout.line);
         let now = self.opened.elapsed().as_millis() as u64;
         let last = self.session.blocks().len().saturating_sub(1);
@@ -186,10 +196,7 @@ impl Pane {
         let margin = px(TOP / 2.0).min(spare.max(px(0.0)));
         layout.total = bounds.size.height + line * above as f32;
 
-        if self.scroll > px(0.0) {
-            self.scroll += layout.total - self.last_total;
-        }
-        self.last_total = layout.total;
+        self.keep_place(layout.total, line * dropped as f32);
         self.scroll = self.scroll.clamp(px(0.0), line * above as f32);
 
         let grid = point(bounds.left() + padding, bounds.top() + margin + self.scroll - line * above as f32);
@@ -198,6 +205,7 @@ impl Pane {
         let first = (hidden + 0.01).floor().max(0.0) as usize;
         let end = (((bounds.bottom() - grid.y) / line).ceil().max(0.0) as usize).min(rows);
         let count = end.saturating_sub(first);
+        let Some(block) = self.session.block_mut(last) else { return };
         layout.next_frame = block.screen.tick_images(now);
         let id = block.id;
         layout.extents.push(Extent { id, below: spare - margin - px(BOTTOM), head: px(0.0), rows });
@@ -235,7 +243,13 @@ impl Pane {
         Some(Header { directory, command: block.command.clone().into(), flow, height })
     }
 
-    fn place_blocks(&mut self, layout: &mut BlocksLayout, padding: Pixels, metrics: &Metrics) {
+    fn place_blocks(
+        &mut self,
+        layout: &mut BlocksLayout,
+        padding: Pixels,
+        metrics: &Metrics,
+        dropped: usize,
+    ) {
         let bounds = layout.bounds;
         let count = self.session.blocks().len();
         // Bringing a block to a new width reflows it. Blocks in view need it
@@ -260,11 +274,13 @@ impl Pane {
         let height = |rows: usize, head: Pixels| head + layout.line * rows as f32 + px(BOTTOM);
         layout.total = sizes.iter().fold(px(0.0), |sum, (_, rows, _, head)| sum + height(*rows, *head));
 
-        // Keep what is being read in place while output arrives below it.
-        if self.scroll > px(0.0) {
-            self.scroll += layout.total - self.last_total;
-        }
-        self.last_total = layout.total;
+        // Blocks that were removed at the top are gone from the total too.
+        let ids = self.session.blocks();
+        let removed = self.blocks.extents.iter().filter(|old| ids.iter().all(|block| block.id != old.id));
+        let removed = removed.fold(px(0.0), |sum, old| sum + height(old.rows, old.head));
+        // The input bar takes its room at the bottom, where scrolling counts from.
+        let taller = bounds.size.height - self.blocks.bounds.size.height;
+        self.keep_place(layout.total, removed + layout.line * dropped as f32 - taller);
         let limit = (layout.total - bounds.size.height).max(px(0.0));
         self.scroll = self.scroll.clamp(px(0.0), limit);
 
