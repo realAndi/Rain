@@ -1,0 +1,52 @@
+# Rain's settings. Rain applies changes as soon as you save this file. Most of
+# them are also in the settings tab: press cmd-comma.
+# Every setting is optional; the values shown are the defaults.
+
+# Any theme by name. Themes come from ~/.config/rain/themes, your Ghostty and
+# Warp themes, and the ones built in. Press cmd-shift-t to try them out.
+# To follow the system: theme = "light:Rain Day,dark:Rain"
+theme = "Rain"
+
+[font]
+# family = "JetBrains Mono"
+# size = 13.0
+# line_height = 1.35
+# ligatures = false
+
+[window]
+# opacity = 0.85      # 1 is solid. cmd-alt-minus and cmd-alt-equals change it
+# blur = true         # blurs what shows through
+# glass = true        # Liquid Glass panels, on macOS 26 and later
+# padding = 14.0
+# columns = 110       # the starting size. Rain remembers the size you give a
+# rows = 34           # window, until you change these
+
+[input]
+# Where you type commands:
+#   "bar"       in Rain's input bar, with a block for each command
+#   "standard"  at your shell's own prompt, as in any other terminal
+# mode = "bar"
+# style = "bubble"            # how the input bar looks: bubble or separator
+# What Tab does while a suggestion is showing:
+#   "accept"  takes the suggestion, and opens the menu when there is none
+#   "menu"    always opens the menu; the right arrow takes the suggestion
+# tab = "accept"
+# suggestions = true
+# predict_next = true         # suggest a next command before you type
+# menu_as_you_type = false
+# highlight = true
+
+[terminal]
+# shell = "/bin/zsh"          # your login shell if not set
+# cursor = "bar"              # bar, block or underline
+# cursor_blink = true
+# option_as_alt = true
+# scrollback_mb = 32          # for each command
+# max_blocks = 500
+# copy_on_select = false
+
+[env]
+# EDITOR = "nvim"
+
+[keys]
+# "cmd-e" = "editor::Clear"

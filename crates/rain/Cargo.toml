@@ -1,0 +1,34 @@
+[package]
+name = "rain"
+description = "Rain, a terminal built on Ghostty's engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rain-term.workspace = true
+rain-suggest.workspace = true
+rain-theme.workspace = true
+anyhow.workspace = true
+env_logger.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+image.workspace = true
+log.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-text.workspace = true
+objc2-foundation.workspace = true
+raw-window-handle.workspace = true
+smallvec.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+# Runs Rain from a script in a hidden window and saves what it draws. For
+# checking changes to the interface; see src/driver.rs.
+driver = ["gpui/test-support", "gpui_platform/test-support"]

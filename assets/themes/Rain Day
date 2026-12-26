@@ -1,0 +1,24 @@
+# Just white, with the same drop of aqua.
+palette = 0=#1c1c1c
+palette = 1=#c2242c
+palette = 2=#207a30
+palette = 3=#8a6000
+palette = 4=#2060c8
+palette = 5=#8a3cb8
+palette = 6=#0b7285
+palette = 7=#666666
+palette = 8=#808080
+palette = 9=#d0383e
+palette = 10=#2a823a
+palette = 11=#926700
+palette = 12=#3069d6
+palette = 13=#9a48ca
+palette = 14=#187d92
+palette = 15=#3c3c3c
+background = #ffffff
+foreground = #1c1c1c
+cursor-color = #007873
+cursor-text = #ffffff
+selection-background = #d4d4d4
+selection-foreground = #000000
+accent = #007873

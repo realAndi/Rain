@@ -1,0 +1,24 @@
+# Deep water, lit from above.
+palette = 0=#18327a
+palette = 1=#ff7d7d
+palette = 2=#70dca2
+palette = 3=#f5cf6c
+palette = 4=#86b2ff
+palette = 5=#c9a2ff
+palette = 6=#62dfe6
+palette = 7=#bccdf2
+palette = 8=#8ba0d6
+palette = 9=#ffa3a3
+palette = 10=#9cebc0
+palette = 11=#fbe09a
+palette = 12=#adcbff
+palette = 13=#dcc2ff
+palette = 14=#97edf2
+palette = 15=#f5f8ff
+background = #051a56
+foreground = #dce7ff
+cursor-color = #4fc3ff
+cursor-text = #051a56
+selection-background = #254aa6
+selection-foreground = #ffffff
+accent = #4fc3ff

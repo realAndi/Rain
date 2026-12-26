@@ -1,0 +1,24 @@
+# The same water on a clear day.
+palette = 0=#10254f
+palette = 1=#be2333
+palette = 2=#15703f
+palette = 3=#805700
+palette = 4=#2451c4
+palette = 5=#7f38b5
+palette = 6=#046a7c
+palette = 7=#4c6190
+palette = 8=#6d7ea6
+palette = 9=#c92c3e
+palette = 10=#1b7746
+palette = 11=#885e00
+palette = 12=#2f5fd6
+palette = 13=#8c46c2
+palette = 14=#0a7083
+palette = 15=#2b4478
+background = #e4eefd
+foreground = #10254f
+cursor-color = #0067b0
+cursor-text = #e4eefd
+selection-background = #b4cef7
+selection-foreground = #071737
+accent = #0067b0

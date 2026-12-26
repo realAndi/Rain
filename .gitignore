@@ -1,0 +1,4 @@
+/target
+/vendor
+/dist
+.DS_Store

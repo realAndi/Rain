@@ -1,0 +1,140 @@
+# Commands Rain describes itself. zsh's own completions fill in everything
+# else, so this only covers what they miss or explain poorly.
+#
+# `sub` lists subcommands. `args` says what kind of argument a command takes:
+#   script   package.json scripts       branch    git branches and tags
+#   changed  files git sees as changed  dir       directories
+#   recipe   just recipes               target    make targets
+
+[git.sub]
+add = "Stage changes for the next commit"
+bisect = "Find the commit that introduced a bug"
+blame = "Show who last changed each line"
+branch = "List, create or delete branches"
+checkout = "Switch branches or restore files"
+cherry-pick = "Apply the changes of existing commits"
+clean = "Remove untracked files"
+clone = "Copy a repository to a new directory"
+commit = "Record staged changes"
+config = "Get and set options"
+diff = "Show unstaged changes, or compare commits"
+fetch = "Download from another repository"
+grep = "Search tracked files"
+init = "Create an empty repository"
+log = "Show commit history"
+merge = "Join another branch into this one"
+mv = "Move or rename a tracked file"
+pull = "Fetch and integrate changes"
+push = "Upload commits to a remote"
+rebase = "Reapply commits on top of another base"
+reflog = "Show where HEAD has been"
+remote = "Manage remote repositories"
+reset = "Move HEAD, and optionally the index and files"
+restore = "Restore files in the working tree"
+revert = "Undo a commit with a new one"
+rm = "Delete tracked files"
+show = "Show a commit or other object"
+stash = "Shelve changes for later"
+status = "Show changed and staged files"
+submodule = "Manage nested repositories"
+switch = "Switch branches"
+tag = "List, create or delete tags"
+worktree = "Work on several branches at once"
+
+[git.args]
+add = "changed"
+restore = "changed"
+diff = "changed"
+switch = "branch"
+checkout = "branch"
+merge = "branch"
+rebase = "branch"
+
+[npm.sub]
+run = "Run a script from package.json"
+install = "Install dependencies"
+ci = "Install exactly what the lockfile says"
+start = "Run the start script"
+test = "Run the test script"
+uninstall = "Remove a package"
+update = "Update packages"
+outdated = "Check for newer versions"
+init = "Create a package.json"
+publish = "Publish the package"
+exec = "Run a command from a package"
+audit = "Check dependencies for vulnerabilities"
+link = "Symlink a package"
+[npm.args]
+run = "script"
+[npx]
+
+[pnpm.sub]
+add = "Install a package"
+dev = "Run the dev script"
+dlx = "Run a package without installing it"
+exec = "Run a command from a package"
+install = "Install dependencies"
+remove = "Remove a package"
+run = "Run a script from package.json"
+test = "Run the test script"
+update = "Update packages"
+[pnpm.args]
+run = "script"
+"" = "script"
+
+[yarn.sub]
+add = "Install a package"
+dlx = "Run a package without installing it"
+install = "Install dependencies"
+remove = "Remove a package"
+run = "Run a script from package.json"
+upgrade = "Update packages"
+[yarn.args]
+run = "script"
+"" = "script"
+
+[bun.sub]
+add = "Install a package"
+build = "Bundle for production"
+create = "Start from a template"
+install = "Install dependencies"
+remove = "Remove a package"
+run = "Run a file or package.json script"
+test = "Run tests"
+update = "Update packages"
+x = "Run a package without installing it"
+[bun.args]
+run = "script"
+
+[docker.sub]
+build = "Build an image from a Dockerfile"
+compose = "Run multi-container applications"
+exec = "Run a command in a running container"
+images = "List images"
+inspect = "Show low-level details"
+kill = "Kill running containers"
+logs = "Show a container's output"
+network = "Manage networks"
+ps = "List containers"
+pull = "Download an image"
+push = "Upload an image"
+restart = "Restart containers"
+rm = "Remove containers"
+rmi = "Remove images"
+run = "Create and run a container"
+start = "Start stopped containers"
+stop = "Stop running containers"
+system = "Manage Docker, including disk use"
+tag = "Name an image"
+volume = "Manage volumes"
+
+[just.args]
+"" = "recipe"
+[make.args]
+"" = "target"
+[cd.args]
+"" = "dir"
+[pushd.args]
+"" = "dir"
+[rmdir.args]
+"" = "dir"

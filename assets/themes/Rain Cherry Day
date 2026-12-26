@@ -1,0 +1,24 @@
+# Cherry blossom, with the same dark red for ink.
+palette = 0=#460a1e
+palette = 1=#c21f1a
+palette = 2=#2c6e2c
+palette = 3=#805000
+palette = 4=#2a56bd
+palette = 5=#7c369e
+palette = 6=#0a6872
+palette = 7=#7d5260
+palette = 8=#996b78
+palette = 9=#cb2f28
+palette = 10=#347634
+palette = 11=#885700
+palette = 12=#3560ca
+palette = 13=#8c44ae
+palette = 14=#127079
+palette = 15=#682a3e
+background = #fcebef
+foreground = #460a1e
+cursor-color = #a50c54
+cursor-text = #fcebef
+selection-background = #f2bfcd
+selection-foreground = #2c0410
+accent = #a50c54

@@ -1,0 +1,24 @@
+# Dark cherries, with a petal of blossom.
+palette = 0=#6a1836
+palette = 1=#ff7268
+palette = 2=#8fd796
+palette = 3=#f6c868
+palette = 4=#92b8ff
+palette = 5=#d99cf5
+palette = 6=#70d9d8
+palette = 7=#e8c4cd
+palette = 8=#c48c9a
+palette = 9=#ff9a90
+palette = 10=#b2e6b6
+palette = 11=#fbdc98
+palette = 12=#b7d0ff
+palette = 13=#e9bdfb
+palette = 14=#9fe8e6
+palette = 15=#fff6f7
+background = #47061e
+foreground = #fce6ea
+cursor-color = #ffa6c6
+cursor-text = #47061e
+selection-background = #8a2a4c
+selection-foreground = #ffffff
+accent = #ffa6c6

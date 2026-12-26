@@ -1,0 +1,20 @@
+[package]
+name = "rain-term"
+description = "Rain's terminal engine: libghostty-vt, the pty, command blocks and image protocols"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+flume.workspace = true
+image.workspace = true
+libghostty-vt.workspace = true
+log.workspace = true
+lz4_flex.workspace = true
+portable-pty.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,5 @@
+# Points the libghostty-vt bindings at the official prebuilt library that
+# scripts/setup.sh downloads and verifies.
+[env]
+GHOSTTY_DIR = { value = "vendor/ghostty-vt", relative = true }
+MACOSX_DEPLOYMENT_TARGET = "13.0"

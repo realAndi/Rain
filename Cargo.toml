@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+rain-term = { path = "crates/rain-term" }
+rain-suggest = { path = "crates/rain-suggest" }
+rain-theme = { path = "crates/rain-theme" }
+
+libghostty-vt = { git = "https://github.com/Uzaaft/libghostty-rs", rev = "2ebb50de3415da4fe3c473f3a10951347a268c87", features = ["png"] }
+gpui = "0.3.0"
+# runtime_shaders: Rain builds with plain Xcode, without the Metal toolchain
+# download. macOS caches the compiled shaders after the first launch.
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+
+anyhow = "1"
+base64 = "0.22"
+env_logger = "0.11"
+flume = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+log = "0.4"
+lz4_flex = "0.11"
+nucleo-matcher = "0.3"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSAccessibility", "NSAppearance", "NSColor", "NSFontManager", "NSGlassEffectView", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-core-foundation = "0.3"
+objc2-core-text = "0.3"
+objc2-foundation = "0.3"
+portable-pty = "0.9"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+# Offers package.json scripts in the order they were written.
+serde_json = { version = "1", features = ["preserve_order"] }
+smallvec = "1"
+tempfile = "3"
+toml = "0.9"
+toml_edit = "0.25"
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"

@@ -1,0 +1,24 @@
+# Just black, with a drop of aqua.
+palette = 0=#262626
+palette = 1=#ff6464
+palette = 2=#74d680
+palette = 3=#f0c75e
+palette = 4=#6cabff
+palette = 5=#d08cf5
+palette = 6=#5fcde8
+palette = 7=#c8c8c8
+palette = 8=#8c8c8c
+palette = 9=#ff9292
+palette = 10=#9fe8a6
+palette = 11=#f8dc92
+palette = 12=#9cc8ff
+palette = 13=#e2b4ff
+palette = 14=#9ae3f5
+palette = 15=#ffffff
+background = #000000
+foreground = #e6e6e6
+cursor-color = #40d6d0
+cursor-text = #000000
+selection-background = #383838
+selection-foreground = #ffffff
+accent = #40d6d0
