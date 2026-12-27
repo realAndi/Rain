@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push makes the check of an older one pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            vendor
+          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/setup.sh') }}
+      - name: Install Rust
+        run: rustup toolchain install
+      - name: Get Ghostty's library
+        run: ./scripts/setup.sh
+      - name: Check the formatting
+        run: cargo fmt --all --check
+      - name: Look for mistakes
+        run: cargo clippy --workspace --all-targets --features rain/driver -- --deny warnings
+      - name: Run the tests
+        run: cargo test --workspace
+
+  app:
+    name: Build the app
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            vendor
+          key: app-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/setup.sh') }}
+      - name: Install Rust
+        run: rustup toolchain install
+      - name: Build Rain.app
+        run: ./scripts/bundle.sh
+        env:
+          RAIN_SIGN_AS: "-"
+      - name: Check that the list of licenses is up to date
+        run: git diff --exit-code THIRD_PARTY_LICENSES.txt

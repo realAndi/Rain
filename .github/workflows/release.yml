@@ -1,0 +1,94 @@
+# Publishes a release when a tag like v0.2.0 is pushed. Every Rain out there
+# then updates itself to it, so this only takes what is tested and signed.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Release
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      # No cache here: a release is built from nothing but its own source.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the version and the secrets
+        env:
+          CERTIFICATE: ${{ secrets.DEVELOPER_ID_P12 }}
+          PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version."
+            exit 1
+          fi
+          if [[ -z "$CERTIFICATE" || -z "$PASSWORD" ]]; then
+            echo "::error::The secrets DEVELOPER_ID_P12 and DEVELOPER_ID_PASSWORD are missing. See the README."
+            exit 1
+          fi
+
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - name: Get Ghostty's library
+        run: ./scripts/setup.sh
+
+      - name: Run the tests
+        run: cargo test --workspace
+
+      - name: Unlock the certificate
+        env:
+          CERTIFICATE: ${{ secrets.DEVELOPER_ID_P12 }}
+          PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/rain.keychain-db"
+          key="$(openssl rand -hex 24)"
+          base64 --decode <<<"$CERTIFICATE" > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$key" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$key" "$keychain"
+          # The certificates between Apple's own and this one.
+          for name in DeveloperIDCA DeveloperIDG2CA; do
+            curl -fsSL -o "$RUNNER_TEMP/$name.cer" "https://www.apple.com/certificateauthority/$name.cer"
+            security import "$RUNNER_TEMP/$name.cer" -k "$keychain"
+          done
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$key" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm "$RUNNER_TEMP/certificate.p12"
+
+      - name: Build and sign
+        run: ./scripts/bundle.sh --release
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          zip="dist/Rain-$version.zip"
+          {
+            git log -1 --format=%b "$GITHUB_REF_NAME"
+            echo
+            echo "Rain updates itself, except for version 0.1.0, which can't yet. To install it, download \`Rain-$version.zip\`, unzip it, and move Rain to your Applications folder. It needs a Mac with Apple silicon. It isn't notarised by Apple yet, so macOS stops it the first time: open System Settings, go to Privacy & Security, and choose Open Anyway."
+            echo
+            echo "SHA-256 of the zip: \`$(shasum -a 256 "$zip" | cut -d' ' -f1)\`"
+          } > "$RUNNER_TEMP/notes.md"
+          # Becomes public only once the zip is up, so no Rain finds half of it.
+          gh release create "$GITHUB_REF_NAME" "$zip" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Rain $version" --notes-file "$RUNNER_TEMP/notes.md"
+
+      - name: Delete the certificate
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          security delete-keychain "$RUNNER_TEMP/rain.keychain-db" 2>/dev/null || true
