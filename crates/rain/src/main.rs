@@ -20,6 +20,7 @@ mod pane;
 mod picker;
 mod placement;
 mod reopen;
+mod scrollbar;
 mod secure;
 mod settings;
 mod settings_tab;
@@ -62,6 +63,8 @@ pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Change theme", Box::new(PickTheme)),
         ("Search history", Box::new(SearchHistory)),
         ("Search output", Box::new(FindInOutput)),
+        ("Scroll to the top", Box::new(ScrollToTop)),
+        ("Scroll to the latest output", Box::new(ScrollToBottom)),
         ("Clear blocks", Box::new(ClearBlocks)),
         ("Select the block above", Box::new(SelectOlderBlock)),
         ("Select the block below", Box::new(SelectNewerBlock)),
@@ -132,6 +135,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-down", SelectNewerBlock, Some("Pane")),
         KeyBinding::new("shift-pageup", PageUp, Some("Pane")),
         KeyBinding::new("shift-pagedown", PageDown, Some("Pane")),
+        KeyBinding::new("cmd-pageup", PageUp, Some("Pane")),
+        KeyBinding::new("cmd-pagedown", PageDown, Some("Pane")),
+        KeyBinding::new("cmd-home", ScrollToTop, Some("Pane")),
+        KeyBinding::new("cmd-end", ScrollToBottom, Some("Pane")),
         KeyBinding::new("pageup", PageUp, editor),
         KeyBinding::new("pagedown", PageDown, editor),
         KeyBinding::new("ctrl-r", SearchHistory, editor),
@@ -162,6 +169,18 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, palette),
         KeyBinding::new("ctrl-c", Dismiss, palette),
     ];
+    // What Mac apps do with these, wherever there is a line to type in.
+    let program = Some("Program");
+    keys.extend([
+        KeyBinding::new("cmd-backspace", DeleteToLineStart, program),
+        KeyBinding::new("cmd-delete", DeleteToLineEnd, program),
+        KeyBinding::new("cmd-left", MoveLineStart, program),
+        KeyBinding::new("cmd-right", MoveLineEnd, program),
+        KeyBinding::new("alt-left", MoveWordLeft, program),
+        KeyBinding::new("alt-right", MoveWordRight, program),
+        KeyBinding::new("alt-delete", DeleteWordRight, program),
+        KeyBinding::new("cmd-.", Interrupt, program),
+    ]);
     // The shell's own prompt. All other keys there are the shell's.
     let line = Some("Line");
     let line_menu = Some("Line && Menu");
@@ -171,7 +190,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("right", MoveRight, line),
         KeyBinding::new("ctrl-f", MoveRight, line),
         KeyBinding::new("ctrl-e", MoveLineEnd, line),
-        KeyBinding::new("alt-right", MoveWordRight, line),
+        KeyBinding::new("home", MoveLineStart, line),
+        KeyBinding::new("end", MoveLineEnd, line),
+        KeyBinding::new("cmd-z", Undo, line),
+        KeyBinding::new("pageup", PageUp, line),
+        KeyBinding::new("pagedown", PageDown, line),
         KeyBinding::new("alt-f", MoveWordRight, Some("Line && !OptionTypes")),
         KeyBinding::new("shift-tab", CompleteBack, line_menu),
         KeyBinding::new("up", MoveUp, line_menu),

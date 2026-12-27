@@ -82,6 +82,14 @@ if [[ $- == *i* && -n "$RAIN_TOKEN" ]]; then
   trap '_rain_debug' DEBUG
   bind '"\e[6973~": kill-whole-line' 2>/dev/null
   bind '"\e[6974~": clear-screen' 2>/dev/null
+  bind '"\e[6978~": beginning-of-line' 2>/dev/null
+  bind '"\e[6979~": end-of-line' 2>/dev/null
+  bind '"\e[6980~": backward-word' 2>/dev/null
+  bind '"\e[6981~": forward-word' 2>/dev/null
+  bind '"\e[6982~": kill-whole-line' 2>/dev/null
+  bind '"\e[6983~": kill-line' 2>/dev/null
+  bind '"\e[6984~": kill-word' 2>/dev/null
+  bind '"\e[6985~": undo' 2>/dev/null
   # Most servers have no terminfo entry for xterm-ghostty.
   if ! declare -F ssh >/dev/null && ! alias ssh >/dev/null 2>&1; then
     ssh() { TERM=xterm-256color command ssh "$@"; }

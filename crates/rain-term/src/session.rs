@@ -36,6 +36,50 @@ const ABANDON_LINE: &[u8] = b"\x1b[6975~";
 /// Followed by the cursor, the old line and the new one. See `_rain_edit`.
 const EDIT_LINE: &str = "\x1b[6976~";
 const ASK_LINE: &[u8] = b"\x1b[6977~";
+
+/// A change to the line being typed that Mac apps have a shortcut for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEdit {
+    GoToStart,
+    GoToEnd,
+    WordLeft,
+    WordRight,
+    DeleteLine,
+    DeleteToEnd,
+    DeleteWordRight,
+    Undo,
+}
+
+impl LineEdit {
+    /// What the shell integration binds to the widget that does this. Works
+    /// whatever keys the person has set up, also in vi mode.
+    fn widget(self) -> &'static [u8] {
+        match self {
+            Self::GoToStart => b"\x1b[6978~",
+            Self::GoToEnd => b"\x1b[6979~",
+            Self::WordLeft => b"\x1b[6980~",
+            Self::WordRight => b"\x1b[6981~",
+            Self::DeleteLine => b"\x1b[6982~",
+            Self::DeleteToEnd => b"\x1b[6983~",
+            Self::DeleteWordRight => b"\x1b[6984~",
+            Self::Undo => b"\x1b[6985~",
+        }
+    }
+
+    /// The keys that do this in most programs with a line to type in.
+    fn keys(self) -> &'static [u8] {
+        match self {
+            Self::GoToStart => b"\x01",
+            Self::GoToEnd => b"\x05",
+            Self::WordLeft => b"\x1bb",
+            Self::WordRight => b"\x1bf",
+            Self::DeleteLine => b"\x15",
+            Self::DeleteToEnd => b"\x0b",
+            Self::DeleteWordRight => b"\x1bd",
+            Self::Undo => b"\x1f",
+        }
+    }
+}
 /// After Enter, what the shell says about the line for this long is about
 /// keys pressed before.
 const ENTER_PAUSE: Duration = Duration::from_millis(100);
@@ -595,6 +639,12 @@ impl Session {
         };
         self.line = Some(Line { text: text.to_owned(), cursor, suggested: false });
         self.send(bytes);
+    }
+
+    /// Edits the line at the shell's own prompt, or in the program that runs.
+    pub fn line_edit(&mut self, edit: LineEdit) {
+        let at_prompt = self.line().is_some();
+        self.send(if at_prompt { edit.widget() } else { edit.keys() });
     }
 
     /// Reads bash's line from the screen, since bash can't tell.
@@ -1335,6 +1385,53 @@ mod tests {
         let ran = h.enter("");
         assert_eq!(ran.command, lines);
         assert!(h.text().contains("\n1\n"), "{}", h.text());
+    }
+
+    /// The shortcuts Mac apps have, wherever the cursor is in the line.
+    fn edits_the_line_like_a_mac_app(shell: &str, rc: &str) {
+        use LineEdit::*;
+        let mut h = Harness::standard(shell, rc);
+        let mut check = |edits: &[LineEdit], text: &str, cursor: usize| {
+            h.session.text("one two three");
+            expect_line(&mut h, "one two three", 13);
+            for edit in edits {
+                h.session.line_edit(*edit);
+            }
+            expect_line(&mut h, text, cursor);
+            h.session.line_edit(DeleteLine);
+            expect_line(&mut h, "", 0);
+        };
+        check(&[GoToStart], "one two three", 0);
+        check(&[GoToStart, GoToEnd], "one two three", 13);
+        check(&[WordLeft], "one two three", 8);
+        check(&[WordLeft, WordLeft], "one two three", 4);
+        check(&[WordLeft, DeleteToEnd], "one two ", 8);
+        check(&[GoToStart, DeleteWordRight, DeleteWordRight], " three", 0);
+        // Shells differ in where the cursor is after this.
+        h.session.text("one two three");
+        expect_line(&mut h, "one two three", 13);
+        h.session.line_edit(DeleteLine);
+        expect_line(&mut h, "", 0);
+        h.session.line_edit(Undo);
+        h.wait("the line again", |h| h.session.line().is_some_and(|line| line.text == "one two three"));
+        h.session.line_edit(GoToStart);
+        h.session.line_edit(WordRight);
+        h.wait("the next word", |h| h.session.line().is_some_and(|line| (3..=4).contains(&line.cursor)));
+    }
+
+    #[test]
+    fn zsh_edits_the_line_like_a_mac_app() {
+        edits_the_line_like_a_mac_app("/bin/zsh", "");
+    }
+
+    #[test]
+    fn zsh_does_so_in_vi_mode_too() {
+        edits_the_line_like_a_mac_app("/bin/zsh", "bindkey -v\n");
+    }
+
+    #[test]
+    fn bash_edits_the_line_like_a_mac_app() {
+        edits_the_line_like_a_mac_app("/bin/bash", "");
     }
 
     #[test]

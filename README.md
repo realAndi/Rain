@@ -58,6 +58,9 @@ Settings, under Privacy & Security. Programs you run in Rain get it too.
 | `⌘⌥-` `⌘⌥=` | Make the window more or less transparent |
 | `⌘↑` `⌘↓` | Select a block. `⌘C` copies its output |
 | `⌘A` | Select what you typed. With nothing typed, all commands and their output |
+| `⌘⌫` `⌘⌦` | Delete the line, or the rest of it |
+| `⌘←` `⌘→` | Go to the start or end of the line. `⌥←` `⌥→` go by word |
+| `⌘End` `⌘Home` | Go to the latest output, or to the oldest. So do `⌘↓` `⌘↑` in standard mode |
 | `⌘K` | Clear |
 | `⌘`-click | Open a link |
 
@@ -69,13 +72,19 @@ don't exist here are left out. A command that starts with a space is not saved.
 package scripts, make targets) and from zsh itself: Rain keeps a hidden zsh and
 asks it what Tab would offer, so every completion you have installed works.
 
+**Scrolling** up keeps your place while a command goes on printing. The button at the
+bottom, or typing, takes you back to the latest output, and Rain stays with it from
+there. Moving up by a line or two, as a touch of the trackpad does, doesn't count.
+The bar on the right can be dragged.
+
 **Images** work with the Kitty, iTerm2 and Sixel protocols. Ghostty's engine
 only knows the first, so Rain translates the other two.
 
 **Standard mode** is an ordinary terminal with your shell's own prompt instead of
 blocks and the input bar. Suggestions, predictions and the completion menu work
 there too, in zsh and bash. When Rain has nothing to complete, the shell gets the
-Tab. Other keys, such as `↑` and `⌃R`, are the shell's own. `[keys]` in the settings
+Tab. The keys that Mac apps edit a line with work there and in programs, `⌘Z` only at
+the prompt. Other keys, such as `↑` and `⌃R`, are the shell's own. `[keys]` in the settings
 file changes Rain's keys here too, and `"none"` leaves one to the shell. To switch, use "Type
 commands in" under Typing in the settings. Open tabs follow at their next prompt.
 
@@ -138,10 +147,11 @@ variables. Rain applies it when you save. Themes are found in:
 - the 17 built into Rain. Six are its own: Rain, Rain Blue and Rain Cherry, each
   with a light partner called Day
 
-**Colours** of any theme can be changed, under Theme in the settings or with `⌘⏎` in
-the list of themes. Click one, then use the picker or type its code. Your changes
-are kept for each theme, under `[colors]` in the settings file. The theme's own
-file stays as it is, and "Reset" goes back to it.
+**Colours** of any theme can be changed. "Customise" under Theme in the settings lists
+every part of it, from the background to the 16 colours that programs use, and so
+does `⌘⏎` in the list of themes. Click a part, then use the picker or type a code.
+Your changes are kept for each theme, under `[colors]` in the settings file. The
+theme's own file stays as it is, and "Reset" goes back to it.
 
 The list (`⌘⇧T`) leaves out those of Ghostty's themes that look the same as
 another one. They still work if you name them in the settings file.

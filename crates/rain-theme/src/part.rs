@@ -59,6 +59,20 @@ impl Part {
     }
 }
 
+impl Part {
+    /// Where it shows, for the ones whose name doesn't say.
+    pub fn purpose(self) -> &'static str {
+        match self {
+            Self::Background => "Behind everything",
+            Self::Foreground => "What programs print",
+            Self::Accent => "The prompt, buttons and highlights",
+            Self::Cursor => "Where you type",
+            Self::Selection => "Behind selected text",
+            Self::Ansi(_) => "",
+        }
+    }
+}
+
 impl TryFrom<String> for Part {
     type Error = anyhow::Error;
 

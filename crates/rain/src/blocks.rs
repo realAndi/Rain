@@ -4,8 +4,8 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     App, Bounds, ContentMask, Corners, Element, ElementId, ElementInputHandler, Entity, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, LayoutId, PathBuilder, Pixels, Point, SharedString, Style,
-    TextAlign, TextRun, Window, fill, point, px, relative, size,
+    GlobalElementId, Hsla, InspectorElementId, LayoutId, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
+    Point, SharedString, Style, TextAlign, TextRun, Window, fill, point, px, relative, size,
 };
 use rain_term::{
     CursorStyle,
@@ -18,6 +18,7 @@ use crate::{
     editor::Flow,
     input, paint,
     pane::{Pane, Selection},
+    scrollbar::Scrollbar,
     settings::{Metrics, Settings, faint_color, hover_color, hsla, selected_color},
     watermark,
 };
@@ -30,6 +31,10 @@ const DIRECTORY: f32 = 22.0;
 /// Columns kept free beside a command for its time and exit code.
 const META_COLS: usize = 18;
 const ACTION: f32 = 24.0;
+/// Lines the view can be moved up by accident, and how long until new output
+/// brings it back.
+const NUDGE: f32 = 2.0;
+const NUDGED: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockAction {
@@ -86,6 +91,8 @@ pub struct BlocksLayout {
     pub cols: u16,
     pub placed: Vec<Placed>,
     pub total: Pixels,
+    /// If there is more than fits.
+    pub scrollbar: Option<Scrollbar>,
     pub fullscreen: bool,
     /// One ordinary terminal instead of blocks.
     pub standard: bool,
@@ -156,6 +163,9 @@ impl Pane {
         } else {
             self.place_blocks(&mut layout, padding, metrics, dropped);
         }
+        if !layout.fullscreen {
+            layout.scrollbar = Scrollbar::new(layout.bounds, layout.total, self.scroll);
+        }
         self.blocks = layout;
         self.blocks.empty = self.is_empty();
     }
@@ -188,11 +198,30 @@ impl Pane {
 
     /// Keeps what is being read in place while output arrives below it, and
     /// while old output is dropped above it.
-    fn keep_place(&mut self, total: Pixels, dropped: Pixels) {
-        if self.scroll > px(0.0) {
-            self.scroll += total - self.last_total + dropped;
-        }
+    fn keep_place(&mut self, total: Pixels, dropped: Pixels, line: Pixels) {
+        let more = total - self.last_total + dropped;
         self.last_total = total;
+        if self.scroll <= px(0.0) {
+            return;
+        }
+        self.scroll += more;
+        // A brush of the trackpad isn't a wish to stay behind.
+        if more > px(0.0) && !self.has_strayed(line) && self.strayed_at.elapsed() > NUDGED {
+            self.scroll = px(0.0);
+        }
+    }
+
+    /// Whether the view was moved away from the end on purpose.
+    pub fn has_strayed(&self, line: Pixels) -> bool {
+        self.strayed > line * NUDGE
+    }
+
+    /// Call once the view can't be further from the end than there is output.
+    fn settle(&mut self) {
+        if self.scroll <= px(0.0) {
+            self.strayed = px(0.0);
+            self.unseen = false;
+        }
     }
 
     /// Fits the last screenful to the pane, with the scrollback above it.
@@ -208,8 +237,9 @@ impl Pane {
         let margin = px(TOP / 2.0).min(spare.max(px(0.0)));
         layout.total = bounds.size.height + line * above as f32;
 
-        self.keep_place(layout.total, line * dropped as f32);
+        self.keep_place(layout.total, line * dropped as f32, line);
         self.scroll = self.scroll.clamp(px(0.0), line * above as f32);
+        self.settle();
 
         let grid = point(bounds.left() + padding, bounds.top() + margin + self.scroll - line * above as f32);
         // Rounding must not let a sliver of the row above in.
@@ -305,9 +335,10 @@ impl Pane {
         let removed = removed.fold(px(0.0), |sum, old| sum + height(old.rows, old.head));
         // The input bar takes its room at the bottom, where scrolling counts from.
         let taller = bounds.size.height - self.blocks.bounds.size.height;
-        self.keep_place(layout.total, removed + layout.line * dropped as f32 - taller);
+        self.keep_place(layout.total, removed + layout.line * dropped as f32 - taller, layout.line);
         let limit = (layout.total - bounds.size.height).max(px(0.0));
         self.scroll = self.scroll.clamp(px(0.0), limit);
+        self.settle();
 
         let mut bottom = bounds.bottom() + self.scroll;
         for (index, rows, header, head) in sizes {
@@ -646,20 +677,54 @@ impl Painter {
         self.meta(block, point(right, at.y), window, cx);
     }
 
+    /// Drawn wider while the pointer is on it. Pane::mouse_down takes hold of
+    /// it; the moves after that count anywhere in the window.
     fn scrollbar(&self, pane: &Entity<Pane>, window: &mut Window, cx: &mut App) {
-        let bounds = self.layout.bounds;
-        let scroll = pane.read(cx).scroll;
-        if self.layout.total <= bounds.size.height || scroll <= px(0.0) {
-            return;
-        }
-        let share = bounds.size.height / self.layout.total;
-        let height = (bounds.size.height * share).max(px(28.0));
-        let travel = bounds.size.height - height;
-        let position = scroll / (self.layout.total - bounds.size.height);
-        let top = bounds.top() + travel * (1.0 - position);
-        let thumb = Bounds::new(point(bounds.right() - px(7.0), top), size(px(4.0), height));
-        let color = hsla(cx.global::<Settings>().ui.muted).opacity(0.45);
-        window.paint_quad(fill(thumb, color).corner_radii(px(2.0)));
+        let Some(bar) = self.layout.scrollbar else { return };
+        let (held, near, away) = {
+            let pane = pane.read(cx);
+            (pane.scroll_grip.is_some(), pane.near_scrollbar, pane.scroll > px(0.0))
+        };
+        let text = hsla(cx.global::<Settings>().ui.text);
+        let wide = if held || near { 7.0 } else { 4.0 };
+        let strong = match (held, near, away) {
+            (true, ..) => 0.55,
+            (_, true, _) => 0.42,
+            (_, _, true) => 0.32,
+            _ => 0.18,
+        };
+        let thumb = Bounds::new(
+            point(bar.lane.right() - px(wide + 2.0), bar.thumb.top()),
+            size(px(wide), bar.thumb.size.height),
+        );
+        window.paint_quad(fill(thumb, text.opacity(strong)).corner_radii(px(wide / 2.0)));
+
+        let (moved, up) = (pane.clone(), pane.clone());
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            if !phase.capture() {
+                return;
+            }
+            let (grip, was_near) = (moved.read(cx).scroll_grip, moved.read(cx).near_scrollbar);
+            if let Some(grip) = grip {
+                moved.update(cx, |pane, cx| pane.scroll_to(bar.scroll_at(event.position.y, grip), cx));
+            }
+            // Text that is being selected can run under the bar.
+            let near = bar.contains(event.position) && (grip.is_some() || event.pressed_button.is_none());
+            if near != was_near {
+                moved.update(cx, |pane, cx| {
+                    pane.near_scrollbar = near;
+                    cx.notify();
+                });
+            }
+        });
+        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+            if phase.capture() && up.read(cx).scroll_grip.is_some() {
+                up.update(cx, |pane, cx| {
+                    pane.scroll_grip = None;
+                    cx.notify();
+                });
+            }
+        });
     }
 
     fn output(&self, block: &Placed, pane: &Entity<Pane>, window: &mut Window, cx: &mut App) {

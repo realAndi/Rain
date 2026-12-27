@@ -145,7 +145,7 @@ impl Palette {
     /// Below the themes: the way to change the selected one.
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let ui = cx.global::<Settings>().ui;
-        let label = "Use it and change its colours or blur";
+        let label = "Use it and customise its colours";
         div().h(px(FOOTER)).px(px(7.0)).border_t_1().border_color(hsla(ui.text).opacity(0.1)).child(
             div()
                 .id("customize")

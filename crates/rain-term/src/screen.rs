@@ -689,6 +689,12 @@ impl Screen {
         flags.is_some_and(|flags| flags.contains(libghostty_vt::key::KittyKeyFlags::REPORT_ALL))
     }
 
+    /// Whether a program understands more keys than old terminals had.
+    pub fn knows_every_key(&self) -> bool {
+        let flags = self.terminal().and_then(|terminal| terminal.kitty_keyboard_flags().ok());
+        flags.is_some_and(|flags| !flags.is_empty())
+    }
+
     pub fn mode(&self, mode: Mode) -> bool {
         self.terminal().is_some_and(|terminal| terminal.mode(mode).unwrap_or(false))
     }

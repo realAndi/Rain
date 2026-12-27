@@ -164,6 +164,14 @@ if [[ -o interactive && -n ${RAIN_TOKEN-} ]]; then
           builtin bindkey -M $map $'\e[6975~' send-break
           builtin bindkey -M $map $'\e[6976~' _rain_edit
           builtin bindkey -M $map $'\e[6977~' _rain_line_asked
+          builtin bindkey -M $map $'\e[6978~' beginning-of-line
+          builtin bindkey -M $map $'\e[6979~' end-of-line
+          builtin bindkey -M $map $'\e[6980~' backward-word
+          builtin bindkey -M $map $'\e[6981~' forward-word
+          builtin bindkey -M $map $'\e[6982~' kill-whole-line
+          builtin bindkey -M $map $'\e[6983~' kill-line
+          builtin bindkey -M $map $'\e[6984~' kill-word
+          builtin bindkey -M $map $'\e[6985~' undo
         done
         # Most servers have no terminfo entry for xterm-ghostty.
         if (( ! $+functions[ssh] && ! $+aliases[ssh] )); then

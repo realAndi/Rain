@@ -77,6 +77,10 @@ actions!(
         PageUp,
         /// Scrolls down a page.
         PageDown,
+        /// Scrolls to the oldest output.
+        ScrollToTop,
+        /// Scrolls to the newest output, and stays with it.
+        ScrollToBottom,
         /// Copies the selection or the selected block.
         Copy,
         /// Pastes from the clipboard.
@@ -96,6 +100,8 @@ actions!(
         InsertNewline,
         Cancel,
         ClearLine,
+        /// Stops the program that runs, as Ctrl-C does.
+        Interrupt,
         DeleteOrExit,
         MoveUp,
         MoveDown,

@@ -248,6 +248,8 @@ pub struct SettingsTab {
     fields: HashMap<usize, Entity<Field>>,
     /// One for each line, to find the one in use.
     lines: Vec<FocusHandle>,
+    /// The parts of the theme are listed.
+    colors_open: bool,
     /// The colour being picked, if any.
     picking: Option<Picking>,
     /// The line whose slider is being dragged.
@@ -291,6 +293,7 @@ impl SettingsTab {
             scroll: ScrollHandle::new(),
             fields,
             lines: LINES.iter().map(|_| cx.focus_handle()).collect(),
+            colors_open: false,
             picking: None,
             dragged: None,
             sample: None,
@@ -302,8 +305,15 @@ impl SettingsTab {
         self.sample.map(|bounds| bounds.bottom())
     }
 
-    /// Goes to the theme's colours, and the opacity and blur below them.
+    fn toggle_colors(&mut self, cx: &mut Context<Self>) {
+        self.colors_open = !self.colors_open;
+        self.picking = None;
+        cx.notify();
+    }
+
+    /// Goes to the theme's colours, and lists them.
     pub fn show_colors(&mut self, cx: &mut Context<Self>) {
+        self.colors_open = true;
         self.scroll.set_offset(point(px(0.0), px(0.0)));
         cx.notify();
     }
@@ -581,7 +591,22 @@ impl SettingsTab {
                 frame(ui).children(options).into_any_element()
             }
             Control::Theme => self.render_themes(ui, cx).into_any_element(),
-            Control::Colors => self.render_colors(cx).into_any_element(),
+            Control::Colors => {
+                // Chevrons, down and right.
+                let (label, icon) =
+                    if self.colors_open { ("Close", "\u{f078}") } else { ("Customise", "\u{f054}") };
+                let icon =
+                    div().font(settings.font()).text_size(px(9.0)).text_color(dim_color(ui)).child(icon);
+                button(("colours", index), label, ui)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon)
+                    .aria_label("Customise the colours of the theme")
+                    .aria_expanded(self.colors_open)
+                    .on_click(cx.listener(|tab, _: &ClickEvent, _, cx| tab.toggle_colors(cx)))
+                    .into_any_element()
+            }
             Control::Font => button(("font", index), config.font.family.clone(), ui)
                 .font_family(config.font.family.clone())
                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::PickFont)))
@@ -650,79 +675,103 @@ impl SettingsTab {
         )
     }
 
-    /// The colours of the theme, and the picker for one of them.
-    fn render_colors(&self, cx: &mut Context<Self>) -> Div {
-        let settings = cx.global::<Settings>();
-        let (ui, theme) = (settings.ui, settings.theme.clone());
-        let picked = self.picking.as_ref().map(|picking| picking.part);
-        let dot = |part: Part, across: f32| {
-            let color = theme.part(part);
-            let edge = hsla(ui.text).opacity(0.25);
-            div().flex_none().size(px(across)).rounded_full().bg(hsla(color)).border_1().border_color(edge)
-        };
-        let tab = cx.entity();
-        let press = |part: Part| {
-            let tab = tab.clone();
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| tab.update(cx, |tab, cx| tab.pick(part, cx))
-        };
-        let row = || div().flex().flex_wrap().justify_end();
-        let main = Part::MAIN.into_iter().enumerate().map(|(index, part)| {
-            let chosen = picked == Some(part);
-            button(("colour", index), part.label(), ui)
-                .flex()
-                .flex_row_reverse()
-                .items_center()
-                .gap(px(7.0))
-                .px(px(9.0))
-                .when(chosen, |button| button.bg(hsla(ui.accent).opacity(0.28)))
-                .on_click(press(part))
-                .child(dot(part, 14.0))
-        });
-        let main = row().gap(px(6.0)).children(main);
-        let ansi = Part::ansi().enumerate().map(|(index, part)| {
-            let chosen = picked == Some(part);
+    /// Every part of the theme by name. A press opens the picker below it.
+    fn render_parts(&self, ui: Interface, cx: &mut Context<Self>) -> Div {
+        let note = |text: &'static str| {
             div()
-                .id(("ansi", index))
-                .tab_index(0)
-                .role(Role::Button)
-                .aria_label(part.label())
-                .p(px(2.0))
-                .rounded_full()
-                .border_2()
-                .border_color(if chosen { hsla(ui.accent) } else { gpui::transparent_black() })
-                .when(!chosen, |swatch| swatch.hover(|s| s.border_color(hsla(ui.text).opacity(0.25))))
-                .focus_visible(|swatch| swatch.border_color(hsla(ui.accent)))
-                .on_click(press(part))
-                .child(dot(part, 18.0))
-        });
-        let ansi = row().children(ansi);
-        let picker = self.picking.as_ref().map(|picking| self.render_picking(picking, ui, cx));
-        // Not wider than its line, so that narrow windows wrap the colours.
-        let colors = div().min_w_0().flex().flex_col().items_end().gap(px(7.0)).py(px(4.0));
-        colors.child(main).child(ansi).children(picker)
+                .px(px(10.0))
+                .pt(px(12.0))
+                .pb(px(4.0))
+                .text_size(px(11.5))
+                .text_color(dim_color(ui))
+                .child(text)
+        };
+        let picking = |parts: &[Part], cx: &mut Context<Self>| {
+            let picking = self.picking.as_ref().filter(|picking| parts.contains(&picking.part));
+            picking.map(|picking| self.render_picking(picking, ui, cx))
+        };
+        let mut list = div().w_full().flex().flex_col().pb(px(4.0));
+        for part in Part::MAIN {
+            list = list.child(self.render_part(part, ui, cx)).children(picking(&[part], cx));
+        }
+        list = list.child(note("Programs such as ls and git choose from these"));
+        // Each next to its bright version.
+        for index in 0..8 {
+            let pair = [Part::Ansi(index), Part::Ansi(index + 8)];
+            let cells = pair.map(|part| self.render_part(part, ui, cx).flex_1().min_w_0());
+            list = list.child(div().flex().gap(px(6.0)).children(cells)).children(picking(&pair, cx));
+        }
+        list
     }
 
-    fn render_picking(&self, picking: &Picking, ui: Interface, cx: &mut Context<Self>) -> Div {
-        let part = picking.part;
-        let changed = cx.global::<Settings>().changed_colors().contains(&part);
-        let field = picking.picker.read(cx).field.clone();
-        let below = div()
-            .w_full()
-            .px(px(3.0))
+    fn render_part(&self, part: Part, ui: Interface, cx: &mut Context<Self>) -> Stateful<Div> {
+        let settings = cx.global::<Settings>();
+        let color = hsla(settings.theme.part(part));
+        let changed = settings.changed_colors().contains(&part);
+        let open = self.picking.as_ref().is_some_and(|picking| picking.part == part);
+        let name = SharedString::from(part.name());
+        let label = part.label();
+        div()
+            .id(name.clone())
+            .tab_index(0)
+            .role(Role::Button)
+            .aria_label(format!("Change the colour of {label}"))
+            .aria_expanded(open)
+            .h(px(34.0))
+            .px(px(10.0))
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(div().flex_1().min_w_0().truncate().child(part.label()))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .cursor_pointer()
+            .when(open, |row| row.bg(hsla(ui.text).opacity(0.07)))
+            .hover(|row| row.bg(hsla(ui.text).opacity(0.07)))
+            .focus_visible(|row| row.border_color(hsla(ui.accent)))
+            .on_click(cx.listener(move |tab, _: &ClickEvent, _, cx| tab.pick(part, cx)))
+            .child(div().flex_none().child(label.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(dim_color(ui))
+                    .child(part.purpose()),
+            )
             .when(changed, |row| {
-                let label = format!("Reset {}", part.label());
-                row.child(
-                    reset("reset colour", label, ui)
-                        .on_click(move |_: &ClickEvent, _, cx| settings::change_color(cx, part, None)),
-                )
+                let id = SharedString::from(format!("reset {name}"));
+                row.child(reset(id, format!("Reset {label}"), ui).on_click(move |_: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    settings::change_color(cx, part, None);
+                }))
             })
-            .child(frame(ui).w(px(84.0)).px(px(9.0)).child(field));
-        let picker = div().max_w_full().pt(px(3.0)).flex().flex_col().gap(px(7.0));
-        picker.child(picking.picker.clone()).child(below)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(34.0))
+                    .h(px(18.0))
+                    .rounded(px(5.0))
+                    .bg(color)
+                    .border_1()
+                    .border_color(hsla(ui.text).opacity(0.25)),
+            )
+    }
+
+    fn render_picking(&self, picking: &Picking, ui: Interface, cx: &mut Context<Self>) -> Div {
+        let field = picking.picker.read(cx).field.clone();
+        let code = div()
+            .px(px(3.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_color(dim_color(ui))
+            .child("Code")
+            .child(frame(ui).w(px(84.0)).px(px(9.0)).text_color(hsla(ui.text)).child(field));
+        let picker = div().max_w_full().px(px(7.0)).pt(px(4.0)).pb(px(10.0)).flex().flex_col().gap(px(7.0));
+        // As wide as the picker, which sits under the colours on the right.
+        div().w_full().flex().justify_end().child(picker.child(picking.picker.clone()).child(code))
     }
 
     fn render_slider(
@@ -839,21 +888,14 @@ impl SettingsTab {
         let edge = hsla(ui.text).opacity(0.08);
         let reset = reset(("reset", index), format!("Reset {}", setting.label), ui)
             .on_click(cx.listener(move |tab, _: &ClickEvent, _, cx| tab.reset(index, cx)));
-        line.track_focus(&self.lines[index])
+        let row = div()
+            .w_full()
             .min_h(px(46.0))
             .px(px(14.0))
             .py(px(7.0))
             .flex()
             .items_center()
             .gap(px(10.0))
-            .bg(hsla(ui.text).opacity(0.035))
-            .border_color(edge)
-            .border_x_1()
-            .border_b_1()
-            .when(first, |line| line.border_t_1().rounded_t(px(11.0)))
-            .when(last, |line| line.rounded_b(px(11.0)))
-            // Beside the colours rather than halfway down the picker.
-            .when(matches!(setting.control, Control::Colors), |line| line.items_start().pt(px(9.0)))
             .child(div().flex_1().min_w(px(90.0)).flex().flex_col().gap(px(2.0)).child(setting.label).when(
                 !hint.is_empty(),
                 |text| {
@@ -862,7 +904,18 @@ impl SettingsTab {
                 },
             ))
             .when(changed, |line| line.child(reset))
-            .child(self.render_control(index, setting, cx))
+            .child(self.render_control(index, setting, cx));
+        let parts = (matches!(setting.control, Control::Colors) && self.colors_open)
+            .then(|| self.render_parts(ui, cx).px(px(4.0)));
+        line.track_focus(&self.lines[index])
+            .bg(hsla(ui.text).opacity(0.035))
+            .border_color(edge)
+            .border_x_1()
+            .border_b_1()
+            .when(first, |line| line.border_t_1().rounded_t(px(11.0)))
+            .when(last, |line| line.rounded_b(px(11.0)))
+            .child(row)
+            .children(parts)
             .into_any_element()
     }
 
@@ -883,7 +936,7 @@ impl SettingsTab {
         if matches!(setting.control, Control::Colors) {
             let theme = &settings.theme.name;
             return match settings.changed_colors().len() {
-                0 => (format!("Click one to change it in {theme}").into(), false),
+                0 => (format!("Make {theme} your own").into(), false),
                 count => (format!("You changed {count} in {theme}").into(), false),
             };
         }

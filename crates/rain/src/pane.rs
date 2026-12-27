@@ -13,7 +13,7 @@ use std::{
 use anyhow::Result;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role,
     ScrollEvent, ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, canvas, div, point,
     prelude::*, px, uniform_list,
 };
@@ -26,7 +26,7 @@ use rain_term::{
     keys::{KeyInput, MouseAction, MouseButton as Button, MouseInput},
     output::Output,
     screen::{PlacedImage, Position, Request, SelectBy, Size},
-    session::{BlockId, Options, Ran, Session, Update},
+    session::{BlockId, LineEdit, Options, Ran, Session, Update},
     shell,
 };
 use rain_theme::config::{InputMode, InputStyle, Tab};
@@ -144,6 +144,15 @@ pub struct Pane {
     /// Distance from the newest output, in pixels.
     pub scroll: Pixels,
     pub last_total: Pixels,
+    /// How far up the wheel has moved since the view was at the end, and when
+    /// it last did.
+    pub strayed: Pixels,
+    pub strayed_at: Instant,
+    /// There is output that came after the view left the end.
+    pub unseen: bool,
+    /// Where the scroll bar is held, while it is being dragged.
+    pub scroll_grip: Option<Pixels>,
+    pub near_scrollbar: bool,
     /// Rows dropped from the top of each block, as of the last look.
     dropped: HashMap<BlockId, usize>,
     /// Where the lines of each command break.
@@ -314,6 +323,11 @@ impl Pane {
             hovered_block: None,
             scroll: px(0.0),
             last_total: px(0.0),
+            strayed: px(0.0),
+            strayed_at: Instant::now(),
+            unseen: false,
+            scroll_grip: None,
+            near_scrollbar: false,
             dropped: HashMap::new(),
             wrapped: HashMap::new(),
             dropped_rows: 0,
@@ -532,6 +546,7 @@ impl Pane {
             }
         }
         self.follow_dropped_rows();
+        self.unseen |= self.away() > px(0.0);
         self.mode_changed(cx);
         self.output_changed(cx);
         let held = self.session.running_mut().is_some_and(|block| block.screen.is_held());
@@ -759,6 +774,38 @@ impl Pane {
         if !(accept && self.accept_ghost(None, cx)) {
             self.complete(true, cx);
         }
+    }
+
+    /// Edits what is being typed: in Rain's editor, or with the keys that do
+    /// the same at the shell's prompt and in programs.
+    fn edit_anywhere(
+        &mut self,
+        edit: LineEdit,
+        cx: &mut Context<Self>,
+        act: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        if self.session.at_prompt() {
+            act(self, cx);
+            return;
+        }
+        let words = matches!(edit, LineEdit::WordLeft | LineEdit::WordRight | LineEdit::DeleteWordRight);
+        // A program with the whole screen, or one that knows modern keys, can
+        // tell Option with an arrow from Escape and a letter.
+        let native =
+            self.session.running().is_some_and(|b| b.screen.is_alternate() || b.screen.knows_every_key());
+        if words && native {
+            cx.propagate();
+            return;
+        }
+        self.session.line_edit(edit);
+        self.key_sent("");
+        self.follow_output(cx);
+    }
+
+    fn interrupt(&mut self, _: &Interrupt, _: &mut Window, cx: &mut Context<Self>) {
+        self.session.interrupt();
+        self.key_sent("");
+        self.follow_output(cx);
     }
 
     /// Lets the shell complete what Rain has nothing for.
@@ -1209,13 +1256,13 @@ impl Pane {
     fn word_right(&mut self, _: &MoveWordRight, _: &mut Window, cx: &mut Context<Self>) {
         let word = next_word(&self.ghost).len();
         if !self.accept_ghost(Some(word), cx) {
-            self.in_editor(cx, |pane, cx| pane.go(Motion::WordRight, false, cx));
+            self.edit_anywhere(LineEdit::WordRight, cx, |pane, cx| pane.go(Motion::WordRight, false, cx));
         }
     }
 
     fn line_end(&mut self, _: &MoveLineEnd, _: &mut Window, cx: &mut Context<Self>) {
         if !self.accept_ghost(None, cx) {
-            self.in_editor(cx, |pane, cx| pane.go(Motion::LineEnd, false, cx));
+            self.edit_anywhere(LineEdit::GoToEnd, cx, |pane, cx| pane.go(Motion::LineEnd, false, cx));
         }
     }
 
@@ -1347,6 +1394,10 @@ impl Pane {
     }
 
     fn select_block(&mut self, older: bool, cx: &mut Context<Self>) {
+        // Without blocks, these keys do what they do in a document.
+        if self.session.is_standard() {
+            return if older { self.scroll_to(Pixels::MAX, cx) } else { self.follow_output(cx) };
+        }
         let blocks = self.session.shown();
         let ids: Vec<BlockId> = blocks.iter().filter(|b| !b.is_startup()).map(|b| b.id).collect();
         let current = self.selected_block.and_then(|id| ids.iter().position(|other| *other == id));
@@ -1388,13 +1439,33 @@ impl Pane {
         let ceiling = self.scroll + height - self.blocks.line * 3.0;
         if bottom < self.scroll || top > ceiling {
             self.scroll = ((top + bottom - height) / 2.0).max(px(0.0));
+            self.strayed = Pixels::MAX;
         }
     }
 
     fn page(&mut self, up: bool, cx: &mut Context<Self>) {
         let step = self.blocks.bounds.size.height * 0.85;
-        self.scroll = (self.scroll + if up { step } else { -step }).max(px(0.0));
+        self.scroll_to(self.away() + if up { step } else { -step }, cx);
+    }
+
+    /// Goes to a distance from the end, and stays with what is there. The
+    /// layout keeps it within what there is.
+    pub fn scroll_to(&mut self, scroll: Pixels, cx: &mut Context<Self>) {
+        self.scroll = scroll.max(px(0.0));
+        self.strayed = Pixels::MAX;
         cx.notify();
+    }
+
+    /// Goes to the newest output, and stays with it as more comes.
+    pub fn follow_output(&mut self, cx: &mut Context<Self>) {
+        self.scroll = px(0.0);
+        cx.notify();
+    }
+
+    /// How far the view is from the end. `scroll` can be more for a moment.
+    fn away(&self) -> Pixels {
+        let limit = self.blocks.total - self.blocks.bounds.size.height;
+        self.scroll.min(limit).max(px(0.0))
     }
 
     fn block_action(&mut self, id: BlockId, action: BlockAction, cx: &mut Context<Self>) {
@@ -1507,6 +1578,12 @@ impl Pane {
         window.focus(&self.focus, cx);
         self.close_menu();
         cx.notify();
+        if let Some(bar) = self.blocks.scrollbar.filter(|bar| bar.contains(event.position)) {
+            let grip = bar.grip(event.position);
+            self.scroll_grip = Some(grip);
+            self.scroll_to(bar.scroll_at(event.position.y, grip), cx);
+            return;
+        }
         if self.mouse_to_program(
             MouseAction::Press,
             Some(Button::Left),
@@ -1564,7 +1641,7 @@ impl Pane {
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Files on their way to a drop come by as a pressed mouse.
-        if cx.has_active_drag() {
+        if cx.has_active_drag() || self.scroll_grip.is_some() {
             return;
         }
         let pressed = event.pressed_button == Some(MouseButton::Left);
@@ -1643,6 +1720,8 @@ impl Pane {
             }
         }
         self.scroll = (self.scroll + delta).max(px(0.0));
+        self.strayed += delta.max(px(0.0));
+        self.strayed_at = Instant::now();
         cx.notify();
     }
 
@@ -1694,6 +1773,42 @@ impl Pane {
             context.add("OptionTypes");
         }
         context
+    }
+
+    /// The way back to the newest output, once the view is some way from it.
+    fn render_way_back(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let line = self.blocks.line;
+        if self.is_fullscreen() || !self.has_strayed(line) || self.away() <= line * 3.0 {
+            return None;
+        }
+        let ui = cx.global::<Settings>().ui;
+        let label = if self.unseen { "New output" } else { "Latest" };
+        let button = div()
+            .id("latest")
+            .role(Role::Button)
+            .aria_label("Go to the latest output")
+            .h(px(28.0))
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .rounded_full()
+            .border_1()
+            .border_color(hsla(ui.text).opacity(0.14))
+            .bg(hsla(ui.raised))
+            .shadow_md()
+            .occlude()
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .text_color(if self.unseen { hsla(ui.text) } else { dim_color(ui) })
+            .hover(|button| button.text_color(hsla(ui.text)).border_color(hsla(ui.accent)))
+            .on_click(cx.listener(|pane, _, window, cx| {
+                window.focus(&pane.focus, cx);
+                pane.follow_output(cx);
+            }))
+            .child(label)
+            .child(div().text_color(hsla(ui.accent)).child("↓"));
+        Some(div().absolute().bottom(px(12.0)).left_0().right_0().flex().justify_center().child(button))
     }
 
     fn render_chip(&self, icon: &'static str, text: String, cx: &App) -> gpui::Div {
@@ -2013,6 +2128,7 @@ impl Render for Pane {
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::clear_line))
+            .on_action(cx.listener(Self::interrupt))
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
             .on_action(cx.listener(Self::right))
@@ -2031,10 +2147,10 @@ impl Render for Pane {
                 cx.listener(|p, _: &MoveLeft, _, cx| p.in_editor(cx, |p, cx| p.go(Motion::Left, false, cx))),
             )
             .on_action(cx.listener(|p, _: &MoveWordLeft, _, cx| {
-                p.in_editor(cx, |p, cx| p.go(Motion::WordLeft, false, cx))
+                p.edit_anywhere(LineEdit::WordLeft, cx, |p, cx| p.go(Motion::WordLeft, false, cx))
             }))
             .on_action(cx.listener(|p, _: &MoveLineStart, _, cx| {
-                p.in_editor(cx, |p, cx| p.go(Motion::LineStart, false, cx))
+                p.edit_anywhere(LineEdit::GoToStart, cx, |p, cx| p.go(Motion::LineStart, false, cx))
             }))
             .on_action(cx.listener(|p, _: &MoveToStart, _, cx| {
                 p.in_editor(cx, |p, cx| p.go(Motion::Start, false, cx))
@@ -2072,13 +2188,13 @@ impl Render for Pane {
                 p.in_editor(cx, |p, cx| p.remove(Motion::WordLeft, cx))
             }))
             .on_action(cx.listener(|p, _: &DeleteWordRight, _, cx| {
-                p.in_editor(cx, |p, cx| p.remove(Motion::WordRight, cx))
+                p.edit_anywhere(LineEdit::DeleteWordRight, cx, |p, cx| p.remove(Motion::WordRight, cx))
             }))
             .on_action(cx.listener(|p, _: &DeleteToLineStart, _, cx| {
-                p.in_editor(cx, |p, cx| p.remove(Motion::LineStart, cx))
+                p.edit_anywhere(LineEdit::DeleteLine, cx, |p, cx| p.remove(Motion::LineStart, cx))
             }))
             .on_action(cx.listener(|p, _: &DeleteToLineEnd, _, cx| {
-                p.in_editor(cx, |p, cx| p.remove(Motion::LineEnd, cx))
+                p.edit_anywhere(LineEdit::DeleteToEnd, cx, |p, cx| p.remove(Motion::LineEnd, cx))
             }))
             .on_action(cx.listener(|p, _: &Yank, _, cx| {
                 p.in_editor(cx, |p, cx| {
@@ -2087,7 +2203,11 @@ impl Render for Pane {
                 });
             }))
             .on_action(cx.listener(|p, _: &Undo, _, cx| {
-                p.in_editor(cx, |p, cx| {
+                // Programs have no usual key for it.
+                if p.session.is_busy() {
+                    return cx.propagate();
+                }
+                p.edit_anywhere(LineEdit::Undo, cx, |p, cx| {
                     p.editor.undo();
                     p.edited(cx);
                 });
@@ -2102,6 +2222,8 @@ impl Render for Pane {
             .on_action(cx.listener(|p, _: &SelectNewerBlock, _, cx| p.select_block(false, cx)))
             .on_action(cx.listener(|p, _: &PageUp, _, cx| p.page(true, cx)))
             .on_action(cx.listener(|p, _: &PageDown, _, cx| p.page(false, cx)))
+            .on_action(cx.listener(|p, _: &ScrollToTop, _, cx| p.scroll_to(Pixels::MAX, cx)))
+            .on_action(cx.listener(|p, _: &ScrollToBottom, _, cx| p.follow_output(cx)))
             .child(measure)
             .child(
                 div()
@@ -2114,6 +2236,7 @@ impl Render for Pane {
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
                     .on_scroll(cx.listener(Self::wheel))
                     .child(BlocksElement { pane: cx.entity() })
+                    .children(self.render_way_back(cx))
                     .when(tips, |area| area.child(self.render_welcome(cx))),
             )
             .when(editing, |pane| pane.child(self.render_input(window, cx)))
