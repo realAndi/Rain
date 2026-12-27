@@ -3,17 +3,33 @@
 use std::{
     cell::OnceCell,
     collections::BTreeMap,
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(try_from = "String")]
 pub struct Color {
     pub r: u8,
     pub g: u8,
     pub b: u8,
+}
+
+impl fmt::Display for Color {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+}
+
+impl TryFrom<String> for Color {
+    type Error = anyhow::Error;
+
+    fn try_from(text: String) -> Result<Self> {
+        Self::parse(&text)
+    }
 }
 
 impl Color {
@@ -31,6 +47,34 @@ impl Color {
         };
         let value = u32::from_str_radix(&wide, 16).with_context(|| format!("{text:?} is not a colour"))?;
         Ok(Self::new((value >> 16) as u8, (value >> 8) as u8, value as u8))
+    }
+
+    /// The hue, the saturation and the brightness, each from 0 to 1. Greys
+    /// have no hue, and get 0.
+    pub fn hsv(self) -> [f32; 3] {
+        let [r, g, b] = [self.r, self.g, self.b].map(|v| f32::from(v) / 255.0);
+        let brightest = r.max(g).max(b);
+        let range = brightest - r.min(g).min(b);
+        if range == 0.0 {
+            return [0.0, 0.0, brightest];
+        }
+        let hue = if brightest == r {
+            (g - b) / range
+        } else if brightest == g {
+            (b - r) / range + 2.0
+        } else {
+            (r - g) / range + 4.0
+        };
+        [(hue / 6.0).rem_euclid(1.0), range / brightest, brightest]
+    }
+
+    pub fn from_hsv([hue, saturation, brightness]: [f32; 3]) -> Self {
+        let channel = |offset: f32| {
+            let at = (offset + hue * 6.0).rem_euclid(6.0);
+            let less = at.min(4.0 - at).clamp(0.0, 1.0);
+            (brightness * (1.0 - saturation * less) * 255.0).round() as u8
+        };
+        Self::new(channel(5.0), channel(3.0), channel(1.0))
     }
 
     /// Moves this colour towards another. 0 keeps it, 1 replaces it.
@@ -572,6 +616,19 @@ mod tests {
         fs::write(dir.path().join("Rain"), text).unwrap();
         let library = Library::load(&[dir.path().into()], Path::new(""));
         assert_eq!(library.get("Rain").unwrap().background, Color::new(0x11, 0x22, 0x33));
+    }
+
+    #[test]
+    fn colours_survive_being_picked_apart() {
+        for value in (0..=0xffffff).step_by(1237) {
+            let color = Color::new((value >> 16) as u8, (value >> 8) as u8, value as u8);
+            assert_eq!(Color::from_hsv(color.hsv()), color);
+            assert_eq!(Color::parse(&color.to_string()).unwrap(), color);
+        }
+        assert_eq!(Color::from_hsv([0.0, 1.0, 1.0]), Color::new(255, 0, 0));
+        // The far end of the hues is red again.
+        assert_eq!(Color::from_hsv([1.0, 1.0, 1.0]), Color::new(255, 0, 0));
+        assert_eq!(Color::from_hsv([2.0 / 3.0, 0.5, 1.0]), Color::new(128, 128, 255));
     }
 
     #[test]

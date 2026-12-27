@@ -12,6 +12,7 @@ use objc2::{
 use crate::{
     pane::{Pane, UNNAMED},
     settings::Settings,
+    update,
     workspace::Workspace,
 };
 
@@ -128,10 +129,13 @@ fn may_quit(cx: &mut App) -> bool {
     if cfg!(not(feature = "driver")) {
         cx.activate(true);
     }
+    // If the answer is no, quitting some other time shouldn't restart Rain.
+    let reopen = update::take_reopen(cx);
     let asked = front.update(cx, |workspace, window, cx| {
         window.activate_window();
-        workspace.ask(Closing::Rain, running, window, cx, |_, _, cx| {
+        workspace.ask(Closing::Rain, running, window, cx, move |_, _, cx| {
             AGREED.set(true);
+            update::set_reopen(reopen, cx);
             cx.quit();
         });
     });

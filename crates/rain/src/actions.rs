@@ -53,6 +53,8 @@ actions!(
         OpenSettings,
         /// Opens the settings file in a text editor.
         OpenSettingsFile,
+        /// Looks for a newer version of Rain.
+        CheckForUpdates,
         /// Tries out and picks a theme.
         PickTheme,
         /// Searches past commands.
@@ -125,7 +127,7 @@ actions!(
     ]
 );
 
-actions!(palette, [Confirm, Dismiss, SelectNext, SelectPrevious]);
+actions!(palette, [Confirm, Customize, Dismiss, SelectNext, SelectPrevious]);
 
 actions!(settings, [NextControl, PreviousControl, LeaveField]);
 

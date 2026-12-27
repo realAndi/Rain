@@ -13,7 +13,7 @@ use gpui::{
 use objc2::{MainThreadMarker, rc::Retained, runtime::AnyClass};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSColor,
-    NSGlassEffectView, NSGlassEffectViewStyle, NSView, NSWorkspace,
+    NSGlassEffectView, NSGlassEffectViewStyle, NSView, NSWindow, NSWorkspace,
 };
 use objc2_core_foundation::CGFloat;
 use rain_theme::Color;
@@ -104,14 +104,19 @@ fn appearance(dark: bool) -> Option<Retained<NSAppearance>> {
 /// Makes the parts macOS draws, such as the window buttons and the shade of
 /// the glass, suit the theme instead of the system's light or dark mode.
 pub fn match_window(window: &Window, dark: bool) {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return };
+    if let Some(window) = native_window(window) {
+        window.setAppearance(appearance(dark).as_deref());
+    }
+}
+
+/// The window as macOS knows it.
+pub fn native_window(window: &Window) -> Option<Retained<NSWindow>> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return None };
     // SAFETY: the handle points to the window's own view, which outlives this
     // call, and GPUI only runs on the main thread.
     let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
-    if let Some(window) = view.window() {
-        window.setAppearance(appearance(dark).as_deref());
-    }
+    view.window()
 }
 
 /// The backing of a floating panel. Put its content in with `child`.

@@ -9,7 +9,7 @@ use gpui::{
     point, prelude::*, px, size,
 };
 use rain_theme::{
-    Config, Interface,
+    Config, Interface, Part,
     config::{self, CursorShape, InputMode, InputStyle, Tab, Value},
     theme::partner,
 };
@@ -18,7 +18,9 @@ use crate::{
     actions::*,
     field::{Changed, Field},
     glass, input,
+    picker::{Picker, PickerEvent},
     settings::{self, Metrics, Settings, dim_color, faint_color, hsla},
+    update::{self, Offer, Updates},
 };
 
 const WIDTH: f32 = 680.0;
@@ -65,8 +67,12 @@ enum Control {
         options: &'static [(&'static str, &'static str)],
     },
     Theme,
+    /// The colours of the theme in use.
+    Colors,
     Font,
     Shell,
+    /// The version of Rain, and what can be done about it.
+    Version,
     File,
 }
 
@@ -131,11 +137,7 @@ macro_rules! choice {
 const LINES: &[Line] = &[
     Line::Heading("Appearance"),
     Line::Setting(Setting { keys: &["theme"], label: "Theme", hint: "", control: Control::Theme }),
-    Line::Setting(Setting { keys: &["font", "family"], label: "Font", hint: "", control: Control::Font }),
-    number!(font.size, config::FONT_SIZE, 1.0, "Text size", ""),
-    number!(font.line_height, config::LINE_HEIGHT, 0.05, "Line height", "1 leaves no space between lines"),
-    toggle!(font.ligatures, "Ligatures", "Join characters such as != and => if the font can"),
-    Line::Heading("Window"),
+    Line::Setting(Setting { keys: &["colors"], label: "Colours", hint: "", control: Control::Colors }),
     Line::Setting(Setting {
         keys: &["window", "opacity"],
         label: "Opacity",
@@ -146,8 +148,22 @@ const LINES: &[Line] = &[
             range: (settings::LOWEST_OPACITY, *config::OPACITY.end()),
         },
     }),
-    toggle!(window.blur, "Blur", "Blur what shows through"),
+    Line::Setting(Setting {
+        keys: &["window", "blur"],
+        label: "Blur amount",
+        hint: "How much to blur what shows through",
+        control: Control::Slider {
+            get: |config| config.window.blur,
+            set: |config, value| config.window.blur = value,
+            range: (*config::BLUR.start(), *config::BLUR.end()),
+        },
+    }),
     toggle!(window.glass, "Liquid Glass", "Make panels out of glass"),
+    Line::Setting(Setting { keys: &["font", "family"], label: "Font", hint: "", control: Control::Font }),
+    number!(font.size, config::FONT_SIZE, 1.0, "Text size", ""),
+    number!(font.line_height, config::LINE_HEIGHT, 0.05, "Line height", "1 leaves no space between lines"),
+    toggle!(font.ligatures, "Ligatures", "Join characters such as != and => if the font can"),
+    Line::Heading("Window"),
     number!(window.padding, config::PADDING, 1.0, "Margin", "Space beside the text"),
     number!(
         window.columns,
@@ -208,6 +224,14 @@ const LINES: &[Line] = &[
         "Lines kept",
         "In each tab or split. The oldest go first"
     ),
+    Line::Heading("Updates"),
+    toggle!(updates.automatic, "Automatic updates", "Get new versions from GitHub when they come out"),
+    Line::Setting(Setting {
+        keys: &[],
+        label: concat!("Rain ", env!("CARGO_PKG_VERSION")),
+        hint: "",
+        control: Control::Version,
+    }),
     Line::Heading("More"),
     Line::Setting(Setting {
         keys: &[],
@@ -224,11 +248,19 @@ pub struct SettingsTab {
     fields: HashMap<usize, Entity<Field>>,
     /// One for each line, to find the one in use.
     lines: Vec<FocusHandle>,
+    /// The colour being picked, if any.
+    picking: Option<Picking>,
     /// The line whose slider is being dragged.
     dragged: Option<usize>,
     /// Where the sample is, in the window, if there is room for it.
     sample: Option<Bounds<Pixels>>,
     _changes: Vec<Subscription>,
+}
+
+struct Picking {
+    part: Part,
+    picker: Entity<Picker>,
+    _events: Subscription,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsTab {}
@@ -242,7 +274,10 @@ impl Focusable for SettingsTab {
 impl SettingsTab {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut fields = HashMap::new();
-        let mut changes = vec![cx.observe_global::<Settings>(|_, cx| cx.notify())];
+        let mut changes = vec![
+            cx.observe_global::<Settings>(|_, cx| cx.notify()),
+            cx.observe_global::<Updates>(|_, cx| cx.notify()),
+        ];
         for (index, line) in LINES.iter().enumerate() {
             let Line::Setting(Setting { control: Control::Number { .. } | Control::Shell, .. }) = line else {
                 continue;
@@ -256,6 +291,7 @@ impl SettingsTab {
             scroll: ScrollHandle::new(),
             fields,
             lines: LINES.iter().map(|_| cx.focus_handle()).collect(),
+            picking: None,
             dragged: None,
             sample: None,
             _changes: changes,
@@ -264,6 +300,37 @@ impl SettingsTab {
 
     pub fn sample_bottom(&self) -> Option<Pixels> {
         self.sample.map(|bounds| bounds.bottom())
+    }
+
+    /// Goes to the theme's colours, and the opacity and blur below them.
+    pub fn show_colors(&mut self, cx: &mut Context<Self>) {
+        self.scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    /// Goes to the version of Rain and the news about it.
+    pub fn show_updates(&mut self, cx: &mut Context<Self>) {
+        let is_version =
+            |line: &Line| matches!(line, Line::Setting(Setting { control: Control::Version, .. }));
+        if let Some(index) = LINES.iter().position(is_version) {
+            self.scroll.scroll_to_item(index);
+        }
+        cx.notify();
+    }
+
+    /// Opens the picker for a colour, or closes it if it is that one's.
+    fn pick(&mut self, part: Part, cx: &mut Context<Self>) {
+        let open = self.picking.take().is_some_and(|picking| picking.part == part);
+        if !open {
+            let color = cx.global::<Settings>().theme.part(part);
+            let picker = cx.new(|cx| Picker::new(color, cx));
+            let events = cx.subscribe(&picker, move |_, _, event, cx| match event {
+                PickerEvent::Moved(color) => settings::try_color(cx, part, *color),
+                PickerEvent::Settled(color) => settings::change_color(cx, part, Some(*color)),
+            });
+            self.picking = Some(Picking { part, picker, _events: events });
+        }
+        cx.notify();
     }
 
     fn setting(index: usize) -> Option<&'static Setting> {
@@ -336,6 +403,10 @@ impl SettingsTab {
 
     /// Shows the settings in use in every field that isn't being typed in.
     fn refresh_fields(&self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(Picking { part, picker, .. }) = &self.picking {
+            let color = cx.global::<Settings>().theme.part(*part);
+            picker.update(cx, |picker, cx| picker.show(color, cx));
+        }
         for (index, field) in &self.fields {
             if field.focus_handle(cx).is_focused(window) {
                 continue;
@@ -407,13 +478,18 @@ impl SettingsTab {
             Control::Theme => {
                 settings::change(cx, keys, default.theme.clone().into(), |c| c.theme = default.theme);
             }
+            Control::Colors => {
+                for part in cx.global::<Settings>().changed_colors() {
+                    settings::change_color(cx, part, None);
+                }
+            }
             Control::Font => {
                 let family = default.font.family;
                 settings::change(cx, keys, family.clone().into(), |config| config.font.family = family);
             }
             // The field's change saves it.
             Control::Shell => self.show_in_field(index, "", cx),
-            Control::File => {}
+            Control::Version | Control::File => {}
         }
     }
 
@@ -505,6 +581,7 @@ impl SettingsTab {
                 frame(ui).children(options).into_any_element()
             }
             Control::Theme => self.render_themes(ui, cx).into_any_element(),
+            Control::Colors => self.render_colors(cx).into_any_element(),
             Control::Font => button(("font", index), config.font.family.clone(), ui)
                 .font_family(config.font.family.clone())
                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::PickFont)))
@@ -520,6 +597,21 @@ impl SettingsTab {
                 })
                 .children(self.fields.get(&index).cloned())
                 .into_any_element(),
+            Control::Version => {
+                let offer = cx.global::<Updates>().offer();
+                let label = match offer {
+                    Offer::Look => "Check now",
+                    Offer::Restart => "Restart now",
+                    Offer::OpenReleases => "Open the releases",
+                };
+                button(("version", index), label, ui)
+                    .on_click(move |_, _, cx| match offer {
+                        Offer::Look => update::look_now(cx),
+                        Offer::Restart => update::restart(cx),
+                        Offer::OpenReleases => cx.open_url(update::RELEASES),
+                    })
+                    .into_any_element()
+            }
             Control::File => button(("file", index), "Open the settings file", ui)
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettingsFile), cx))
                 .into_any_element(),
@@ -558,6 +650,81 @@ impl SettingsTab {
         )
     }
 
+    /// The colours of the theme, and the picker for one of them.
+    fn render_colors(&self, cx: &mut Context<Self>) -> Div {
+        let settings = cx.global::<Settings>();
+        let (ui, theme) = (settings.ui, settings.theme.clone());
+        let picked = self.picking.as_ref().map(|picking| picking.part);
+        let dot = |part: Part, across: f32| {
+            let color = theme.part(part);
+            let edge = hsla(ui.text).opacity(0.25);
+            div().flex_none().size(px(across)).rounded_full().bg(hsla(color)).border_1().border_color(edge)
+        };
+        let tab = cx.entity();
+        let press = |part: Part| {
+            let tab = tab.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| tab.update(cx, |tab, cx| tab.pick(part, cx))
+        };
+        let row = || div().flex().flex_wrap().justify_end();
+        let main = Part::MAIN.into_iter().enumerate().map(|(index, part)| {
+            let chosen = picked == Some(part);
+            button(("colour", index), part.label(), ui)
+                .flex()
+                .flex_row_reverse()
+                .items_center()
+                .gap(px(7.0))
+                .px(px(9.0))
+                .when(chosen, |button| button.bg(hsla(ui.accent).opacity(0.28)))
+                .on_click(press(part))
+                .child(dot(part, 14.0))
+        });
+        let main = row().gap(px(6.0)).children(main);
+        let ansi = Part::ansi().enumerate().map(|(index, part)| {
+            let chosen = picked == Some(part);
+            div()
+                .id(("ansi", index))
+                .tab_index(0)
+                .role(Role::Button)
+                .aria_label(part.label())
+                .p(px(2.0))
+                .rounded_full()
+                .border_2()
+                .border_color(if chosen { hsla(ui.accent) } else { gpui::transparent_black() })
+                .when(!chosen, |swatch| swatch.hover(|s| s.border_color(hsla(ui.text).opacity(0.25))))
+                .focus_visible(|swatch| swatch.border_color(hsla(ui.accent)))
+                .on_click(press(part))
+                .child(dot(part, 18.0))
+        });
+        let ansi = row().children(ansi);
+        let picker = self.picking.as_ref().map(|picking| self.render_picking(picking, ui, cx));
+        // Not wider than its line, so that narrow windows wrap the colours.
+        let colors = div().min_w_0().flex().flex_col().items_end().gap(px(7.0)).py(px(4.0));
+        colors.child(main).child(ansi).children(picker)
+    }
+
+    fn render_picking(&self, picking: &Picking, ui: Interface, cx: &mut Context<Self>) -> Div {
+        let part = picking.part;
+        let changed = cx.global::<Settings>().changed_colors().contains(&part);
+        let field = picking.picker.read(cx).field.clone();
+        let below = div()
+            .w_full()
+            .px(px(3.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(div().flex_1().min_w_0().truncate().child(part.label()))
+            .when(changed, |row| {
+                let label = format!("Reset {}", part.label());
+                row.child(
+                    reset("reset colour", label, ui)
+                        .on_click(move |_: &ClickEvent, _, cx| settings::change_color(cx, part, None)),
+                )
+            })
+            .child(frame(ui).w(px(84.0)).px(px(9.0)).child(field));
+        let picker = div().max_w_full().pt(px(3.0)).flex().flex_col().gap(px(7.0));
+        picker.child(picking.picker.clone()).child(below)
+    }
+
     fn render_slider(
         &self,
         index: usize,
@@ -569,7 +736,6 @@ impl SettingsTab {
     ) -> AnyElement {
         const KNOB: f32 = 16.0;
         let share = ((value - range.0) / (range.1 - range.0)).clamp(0.0, 1.0);
-        let held = self.dragged == Some(index);
         let tab = cx.entity();
         let value_at = move |bounds: Bounds<Pixels>, x: Pixels| {
             let along = (x - bounds.left() - px(KNOB / 2.0)) / (bounds.size.width - px(KNOB));
@@ -598,23 +764,21 @@ impl SettingsTab {
                         });
                     }
                 });
-                if held {
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                        if phase.capture() {
-                            moved.update(cx, |tab, cx| {
-                                tab.slide(index, value_at(bounds, event.position.x), cx);
-                            });
-                        }
-                    });
-                    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-                        if phase.capture() {
-                            up.update(cx, |tab, cx| {
-                                tab.dragged = None;
-                                tab.save_slider(index, cx);
-                            });
-                        }
-                    });
-                }
+                // Always listening, because a quick tap can be over before the
+                // slider is drawn again.
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase.capture() && moved.read(cx).dragged == Some(index) {
+                        moved.update(cx, |tab, cx| tab.slide(index, value_at(bounds, event.position.x), cx));
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase.capture() && up.read(cx).dragged == Some(index) {
+                        up.update(cx, |tab, cx| {
+                            tab.dragged = None;
+                            tab.save_slider(index, cx);
+                        });
+                    }
+                });
             },
         );
         let percent = format!("{:.0}%", value * 100.0);
@@ -670,22 +834,11 @@ impl SettingsTab {
         let is_heading = |index: usize| matches!(LINES.get(index), None | Some(Line::Heading(_)));
         let (first, last) = (is_heading(index - 1), is_heading(index + 1));
         let settings = cx.global::<Settings>();
-        let changed = is_changed(setting, &settings.config);
+        let changed = is_changed(setting, &settings.config, &settings.theme.name);
         let (hint, wrong) = self.hint(index, setting, cx);
         let edge = hsla(ui.text).opacity(0.08);
-        let reset = div()
-            .id(("reset", index))
-            .role(Role::Button)
-            .aria_label(format!("Reset {}", setting.label))
-            .flex_none()
-            .px(px(6.0))
-            .py(px(2.0))
-            .rounded(px(6.0))
-            .text_size(px(11.5))
-            .text_color(faint_color(ui))
-            .hover(|button| button.text_color(hsla(ui.text)).bg(hsla(ui.text).opacity(0.08)))
-            .on_click(cx.listener(move |tab, _: &ClickEvent, _, cx| tab.reset(index, cx)))
-            .child("Reset");
+        let reset = reset(("reset", index), format!("Reset {}", setting.label), ui)
+            .on_click(cx.listener(move |tab, _: &ClickEvent, _, cx| tab.reset(index, cx)));
         line.track_focus(&self.lines[index])
             .min_h(px(46.0))
             .px(px(14.0))
@@ -699,6 +852,8 @@ impl SettingsTab {
             .border_b_1()
             .when(first, |line| line.border_t_1().rounded_t(px(11.0)))
             .when(last, |line| line.rounded_b(px(11.0)))
+            // Beside the colours rather than halfway down the picker.
+            .when(matches!(setting.control, Control::Colors), |line| line.items_start().pt(px(9.0)))
             .child(div().flex_1().min_w(px(90.0)).flex().flex_col().gap(px(2.0)).child(setting.label).when(
                 !hint.is_empty(),
                 |text| {
@@ -720,6 +875,17 @@ impl SettingsTab {
         }
         if setting.keys == ["window", "glass"] && !glass::is_available() {
             return ("Needs macOS 26 or later".into(), false);
+        }
+        if matches!(setting.control, Control::Version) {
+            let (text, wrong) = cx.global::<Updates>().explain(settings.config.updates.automatic);
+            return (text.into(), wrong);
+        }
+        if matches!(setting.control, Control::Colors) {
+            let theme = &settings.theme.name;
+            return match settings.changed_colors().len() {
+                0 => (format!("Click one to change it in {theme}").into(), false),
+                count => (format!("You changed {count} in {theme}").into(), false),
+            };
         }
         let needs_bar = matches!(setting.keys, ["input", "style" | "highlight"]);
         if needs_bar && settings.config.input.mode == InputMode::Standard {
@@ -837,17 +1003,18 @@ impl SettingsTab {
     }
 }
 
-/// Whether a setting differs from its default.
-fn is_changed(setting: &Setting, config: &Config) -> bool {
+/// Whether a setting differs from its default, or a colour from `theme`'s own.
+fn is_changed(setting: &Setting, config: &Config, theme: &str) -> bool {
     let default = Config::default();
     match &setting.control {
         Control::Toggle { get, .. } => get(config) != get(&default),
         Control::Number { get, .. } | Control::Slider { get, .. } => get(config) != get(&default),
         Control::Choice { get, .. } => get(config) != get(&default),
         Control::Theme => config.theme != default.theme,
+        Control::Colors => config.changes_to(theme).is_some_and(|(_, changes)| !changes.is_empty()),
         Control::Font => config.font.family != default.font.family,
         Control::Shell => config.terminal.shell.is_some(),
-        Control::File => false,
+        Control::Version | Control::File => false,
     }
 }
 
@@ -892,6 +1059,22 @@ fn frame(ui: Interface) -> Div {
         .border_1()
         .border_color(hsla(ui.text).opacity(0.14))
         .bg(hsla(ui.text).opacity(0.04))
+}
+
+/// Goes back to what a setting was at first.
+fn reset(id: impl Into<gpui::ElementId>, label: String, ui: Interface) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .flex_none()
+        .px(px(6.0))
+        .py(px(2.0))
+        .rounded(px(6.0))
+        .text_size(px(11.5))
+        .text_color(faint_color(ui))
+        .hover(|button| button.text_color(hsla(ui.text)).bg(hsla(ui.text).opacity(0.08)))
+        .child("Reset")
 }
 
 fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, ui: Interface) -> Stateful<Div> {
@@ -1012,10 +1195,17 @@ mod tests {
                         assert_eq!(Config::load(&path).unwrap(), config, "{:?}", setting.keys);
                     }
                 }
-                Control::Theme | Control::Font | Control::Shell | Control::File => continue,
+                Control::Theme
+                | Control::Colors
+                | Control::Font
+                | Control::Shell
+                | Control::Version
+                | Control::File => {
+                    continue;
+                }
             }
             assert_eq!(Config::load(&path).unwrap(), config, "{:?}", setting.keys);
-            assert!(is_changed(setting, &config), "{:?}", setting.keys);
+            assert!(is_changed(setting, &config, ""), "{:?}", setting.keys);
         }
     }
 

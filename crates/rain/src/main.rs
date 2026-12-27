@@ -3,6 +3,7 @@
 mod actions;
 mod activity;
 mod blocks;
+mod blur;
 mod closing;
 #[cfg(feature = "driver")]
 mod driver;
@@ -16,6 +17,7 @@ mod memory;
 mod paint;
 mod palette;
 mod pane;
+mod picker;
 mod placement;
 mod reopen;
 mod secure;
@@ -25,6 +27,7 @@ mod splits;
 mod sprites;
 mod strip;
 mod text_input;
+mod update;
 mod watermark;
 mod workspace;
 
@@ -68,6 +71,7 @@ pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Smaller text", Box::new(ZoomOut)),
         ("Reset text size", Box::new(ZoomReset)),
         ("Open settings", Box::new(OpenSettings)),
+        ("Check for updates", Box::new(CheckForUpdates)),
         ("Open the settings file", Box::new(OpenSettingsFile)),
         ("Quit Rain", Box::new(Quit)),
     ]
@@ -154,6 +158,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", SelectNext, palette),
         KeyBinding::new("shift-tab", SelectPrevious, palette),
         KeyBinding::new("enter", Confirm, palette),
+        KeyBinding::new("cmd-enter", Customize, palette),
         KeyBinding::new("escape", Dismiss, palette),
         KeyBinding::new("ctrl-c", Dismiss, palette),
     ];
@@ -257,6 +262,7 @@ pub fn bind_keys(cx: &mut App) {
 fn set_menus(cx: &App) {
     cx.set_menus([
         Menu::new("Rain").items([
+            MenuItem::action("Check for Updates…", CheckForUpdates),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::action("Change Theme…", PickTheme),
             MenuItem::separator(),
@@ -362,6 +368,7 @@ fn main() {
         cx.on_action(|_: &NewWindow, cx| open_window(None, cx).detach_and_log_err(cx));
         set_menus(cx);
         settings::watch(cx);
+        update::start(cx);
         cx.on_window_closed(|cx, id| {
             if cx.windows().is_empty() {
                 // This quits Rain, so the window's tabs come back next time.
@@ -374,6 +381,7 @@ fn main() {
         cx.on_app_quit(|cx| {
             secure::stop();
             reopen::save(cx);
+            update::finish(cx);
             async {}
         })
         .detach();

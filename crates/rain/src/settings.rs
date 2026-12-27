@@ -16,7 +16,7 @@ use gpui::{
 use rain_suggest::{history::History, native::Native};
 use rain_term::{Rgb, screen::Colors};
 use rain_theme::{
-    Color, Config, Interface, Library, Theme,
+    Color, Config, Interface, Library, Part, Theme,
     config::{self, Value},
     theme::GHOSTTY,
 };
@@ -151,10 +151,31 @@ impl Settings {
     }
 
     pub fn apply_theme(&mut self, cx: &App) {
-        match self.library.get(self.config.theme_name(system_is_dark(cx))) {
+        match self.theme_named(self.config.theme_name(system_is_dark(cx))) {
             Ok(theme) => self.set_theme(theme),
             Err(error) => self.problem = Some(format!("{error:#}")),
         }
+    }
+
+    /// A theme with your changes to its colours.
+    pub fn theme_named(&self, name: &str) -> anyhow::Result<Theme> {
+        let theme = self.library.get(name)?;
+        Ok(match self.config.changes_to(&theme.name) {
+            Some((_, changes)) => theme.with(changes),
+            None => theme,
+        })
+    }
+
+    /// What the settings file calls the theme in use, in its list of changes.
+    fn name_in_file(&self) -> String {
+        let theme = &self.theme.name;
+        self.config.changes_to(theme).map_or(theme.as_str(), |(name, _)| name).to_owned()
+    }
+
+    /// The colours of the theme in use that you changed.
+    pub fn changed_colors(&self) -> Vec<Part> {
+        let changes = self.config.changes_to(&self.theme.name);
+        changes.map(|(_, changes)| changes.keys().copied().collect()).unwrap_or_default()
     }
 
     pub fn set_theme(&mut self, theme: Theme) {
@@ -199,6 +220,17 @@ impl Settings {
     /// How solid the window is, from 0 to 1.
     pub fn opacity(&self) -> f32 {
         if self.solid { 1.0 } else { self.config.window.opacity }
+    }
+
+    /// How much to blur what shows through the window, from 0 to 1.
+    pub fn blur(&self) -> f32 {
+        if self.is_opaque() { 0.0 } else { self.config.window.blur }
+    }
+
+    /// Whether nothing shows through anywhere. Glass needs something behind it
+    /// even if the rest of the window is solid.
+    fn is_opaque(&self) -> bool {
+        self.opacity() >= 1.0 && !self.has_glass()
     }
 
     pub fn has_glass(&self) -> bool {
@@ -272,19 +304,52 @@ pub fn reload(cx: &mut App) {
 /// Changes a setting now and in the settings file. `keys` say where it is in
 /// the file, and `apply` makes the same change to the settings in use.
 pub fn change(cx: &mut App, keys: &[&str], value: Value, apply: impl FnOnce(&mut Config)) {
+    change_or_remove(cx, keys, Some(value), apply);
+}
+
+/// The same, but without a value it takes the setting out of the file.
+fn change_or_remove(cx: &mut App, keys: &[&str], value: Option<Value>, apply: impl FnOnce(&mut Config)) {
     cx.update_global::<Settings, _>(|settings, cx| {
         apply(&mut settings.config);
         settings.problem = None;
-        if keys == ["theme"] {
+        if matches!(keys, ["theme"] | ["colors", ..]) {
             settings.apply_theme(cx);
         }
         let up_to_date = settings.seen == settings.file_time();
-        match config::save(&settings.paths.config_file(), keys, value) {
+        let file = settings.paths.config_file();
+        let saved = match value {
+            Some(value) => config::save(&file, keys, value),
+            None => config::remove(&file, keys),
+        };
+        match saved {
             // Reading it again would only undo what changes in the meantime.
             Ok(()) if up_to_date => settings.seen = settings.file_time(),
             Ok(()) => {}
             Err(error) => settings.problem = Some(format!("The change wasn't saved: {error:#}")),
         }
+    });
+}
+
+/// Shows a colour in the theme in use, without saving it yet.
+pub fn try_color(cx: &mut App, part: Part, color: Color) {
+    cx.update_global::<Settings, _>(|settings, cx| {
+        if settings.theme.part(part) != color {
+            let theme = settings.name_in_file();
+            settings.config.set_color(&theme, part, Some(color));
+            settings.apply_theme(cx);
+        }
+    });
+}
+
+/// Changes a colour of the theme in use, or goes back to the theme's own.
+pub fn change_color(cx: &mut App, part: Part, color: Option<Color>) {
+    let settings = cx.global::<Settings>();
+    let theme = settings.name_in_file();
+    let own = settings.library.get(&theme).ok().map(|theme| theme.part(part));
+    let color = color.filter(|color| Some(*color) != own);
+    let value = color.map(|color| color.to_string().into());
+    change_or_remove(cx, &["colors", &theme, &part.name()], value, |config| {
+        config.set_color(&theme, part, color);
     });
 }
 
@@ -305,13 +370,7 @@ pub fn apply_window_background(settings: &Settings, window: &mut Window) {
 }
 
 pub fn background_appearance(settings: &Settings) -> gpui::WindowBackgroundAppearance {
-    use gpui::WindowBackgroundAppearance::{Blurred, Opaque, Transparent};
-    // Glass needs something behind it even if the rest of the window is solid.
-    if settings.opacity() >= 1.0 && !settings.has_glass() {
-        Opaque
-    } else if settings.config.window.blur {
-        Blurred
-    } else {
-        Transparent
-    }
+    use gpui::WindowBackgroundAppearance::{Opaque, Transparent};
+    // Not `Blurred`: `Blur` does that, with a choice of how much.
+    if settings.is_opaque() { Opaque } else { Transparent }
 }

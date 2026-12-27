@@ -15,7 +15,7 @@ theme = "Rain"
 
 [window]
 # opacity = 0.85      # 1 is solid. cmd-alt-minus and cmd-alt-equals change it
-# blur = true         # blurs what shows through
+# blur = 0.5          # how much to blur what shows through. 0 is not at all
 # glass = true        # Liquid Glass panels, on macOS 26 and later
 # padding = 14.0
 # columns = 110       # the starting size. Rain remembers the size you give a
@@ -48,9 +48,20 @@ theme = "Rain"
 # max_blocks = 500            # commands kept in each
 # copy_on_select = false
 
+[updates]
+# automatic = true            # get new versions from GitHub when they come out.
+#                             # They take over when you quit Rain
+
 [env]
 # EDITOR = "nvim"
 
 [keys]
 # "ctrl-g" = "rain::SearchHistory"
 # "ctrl-space" = "none"       # leaves a key to the shell or the program
+
+# Your changes to a theme, under its name. The settings tab writes these when you
+# pick a colour. The others are foreground, cursor, selection, black, red, green,
+# yellow, blue, magenta, cyan, white and bright_black to bright_white.
+# [colors."Rain Blue"]
+# background = "#051a56"
+# accent = "#4fc3ff"

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build dist/Rain.app. Pass --install to copy it to /Applications as well.
+# Build dist/Rain.app. Pass --install to copy it to /Applications as well, or
+# --release to make the zip that goes on GitHub, which other copies of Rain
+# update themselves from.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -79,7 +81,10 @@ certificate() {
   echo -
 }
 sign_as="${RAIN_SIGN_AS:-$(certificate)}"
-codesign --force --timestamp=none --sign "$sign_as" "$app"
+# With a timestamp from Apple, a release stays valid after the certificate ends.
+timestamp=--timestamp=none
+[[ "${1:-}" == --release ]] && timestamp=--timestamp
+codesign --force "$timestamp" --sign "$sign_as" "$app"
 if [[ "$sign_as" == - ]]; then
   echo "Signed without a certificate: macOS will ask for permissions again after each build."
 fi
@@ -97,4 +102,16 @@ if [[ "${1:-}" == --install ]]; then
   rm -rf /Applications/Rain.app
   cp -R "$app" /Applications/Rain.app
   echo "Installed /Applications/Rain.app"
+fi
+
+if [[ "${1:-}" == --release ]]; then
+  # The same check that Rain makes before it uses an update.
+  codesign --verify --strict "-R=$(cat assets/signed-by-rain.req)" "$app" || {
+    echo "A release has to be signed with the Developer ID in assets/signed-by-rain.req." >&2
+    exit 1
+  }
+  zip="dist/Rain-$version.zip"
+  rm -f "$zip"
+  ditto -c -k --keepParent "$app" "$zip"
+  echo "Made $zip"
 fi

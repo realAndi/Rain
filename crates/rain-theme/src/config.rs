@@ -8,8 +8,13 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 pub use toml_edit::Value;
+
+use crate::{
+    part::{Changes, Part},
+    theme::Color,
+};
 
 /// The commented file new users start from.
 pub const TEMPLATE: &str = include_str!("../../../assets/config.toml");
@@ -18,6 +23,7 @@ pub const TEMPLATE: &str = include_str!("../../../assets/config.toml");
 pub const FONT_SIZE: RangeInclusive<f32> = 6.0..=72.0;
 pub const LINE_HEIGHT: RangeInclusive<f32> = 1.0..=3.0;
 pub const OPACITY: RangeInclusive<f32> = 0.1..=1.0;
+pub const BLUR: RangeInclusive<f32> = 0.0..=1.0;
 pub const PADDING: RangeInclusive<f32> = 0.0..=80.0;
 pub const COLUMNS: RangeInclusive<u16> = 20..=500;
 pub const ROWS: RangeInclusive<u16> = 6..=200;
@@ -32,8 +38,11 @@ pub struct Config {
     pub window: Window,
     pub input: Input,
     pub terminal: Terminal,
+    pub updates: Updates,
     pub env: BTreeMap<String, String>,
     pub keys: BTreeMap<String, String>,
+    /// Your changes to the colours of themes, by the theme's name.
+    pub colors: BTreeMap<String, Changes>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -49,13 +58,32 @@ pub struct Font {
 #[serde(default, deny_unknown_fields)]
 pub struct Window {
     pub opacity: f32,
-    pub blur: bool,
+    /// How much to blur what shows through, from 0 to 1.
+    #[serde(deserialize_with = "amount")]
+    pub blur: f32,
     pub glass: bool,
     pub padding: f32,
     pub columns: u16,
     pub rows: u16,
     pub restore_tabs: bool,
     pub confirm_close: bool,
+}
+
+/// As much as macOS blurs its own windows.
+const DEFAULT_BLUR: f32 = 0.5;
+
+/// Reads an amount that once was only on or off.
+fn amount<'de, D: Deserializer<'de>>(from: D) -> Result<f32, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "expected a number from 0 to 1")]
+    enum Amount {
+        Switch(bool),
+        Number(f32),
+    }
+    Ok(match Amount::deserialize(from)? {
+        Amount::Switch(on) => f32::from(on) * DEFAULT_BLUR,
+        Amount::Number(amount) => amount,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -117,6 +145,12 @@ pub struct Terminal {
     pub copy_on_select: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Updates {
+    pub automatic: bool,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -125,8 +159,10 @@ impl Default for Config {
             window: Window::default(),
             input: Input::default(),
             terminal: Terminal::default(),
+            updates: Updates::default(),
             env: BTreeMap::new(),
             keys: BTreeMap::new(),
+            colors: BTreeMap::new(),
         }
     }
 }
@@ -141,7 +177,7 @@ impl Default for Window {
     fn default() -> Self {
         Self {
             opacity: 0.85,
-            blur: true,
+            blur: DEFAULT_BLUR,
             glass: true,
             padding: 14.0,
             columns: 110,
@@ -181,12 +217,19 @@ impl Default for Terminal {
     }
 }
 
+impl Default for Updates {
+    fn default() -> Self {
+        Self { automatic: true }
+    }
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         let mut config: Self = toml::from_str(text)?;
         config.font.size = within(config.font.size, FONT_SIZE);
         config.font.line_height = within(config.font.line_height, LINE_HEIGHT);
         config.window.opacity = within(config.window.opacity, OPACITY);
+        config.window.blur = within(config.window.blur, BLUR);
         config.window.padding = within(config.window.padding, PADDING);
         config.window.columns = within(config.window.columns, COLUMNS);
         config.window.rows = within(config.window.rows, ROWS);
@@ -230,6 +273,22 @@ impl Config {
             (true, false) => theme_pair(name, self.theme_name(true)),
         }
     }
+
+    /// Your changes to a theme, and the name they are under.
+    pub fn changes_to(&self, theme: &str) -> Option<(&str, &Changes)> {
+        let found = self.colors.get_key_value(theme);
+        let found = found.or_else(|| self.colors.iter().find(|(name, _)| name.eq_ignore_ascii_case(theme)));
+        found.map(|(name, changes)| (name.as_str(), changes))
+    }
+
+    /// Changes a colour of a theme, or goes back to the theme's own.
+    pub fn set_color(&mut self, theme: &str, part: Part, color: Option<Color>) {
+        let changes = self.colors.entry(theme.to_owned()).or_default();
+        match color {
+            Some(color) => changes.insert(part, color),
+            None => changes.remove(&part),
+        };
+    }
 }
 
 /// A `theme` setting that follows the system.
@@ -266,29 +325,66 @@ pub fn ensure_file(path: &Path) -> Result<()> {
 /// Changes one setting in the file and leaves the rest as it is. `keys` are
 /// its section and name.
 pub fn save(path: &Path, keys: &[&str], value: Value) -> Result<()> {
+    edit(path, |document| {
+        let (last, parents) = keys.split_last().context("a setting needs a name")?;
+        // Comments at the end are about the section they follow, so they stay
+        // above a new one.
+        let mut comments = String::new();
+        if parents.first().is_some_and(|section| !document.contains_key(section)) {
+            comments = document.trailing().as_str().unwrap_or_default().to_owned();
+            document.set_trailing("");
+        }
+        let mut table: &mut dyn toml_edit::TableLike = document.as_table_mut();
+        for key in parents {
+            let new = || {
+                let mut section = toml_edit::Table::new();
+                // Without a heading of its own if it only has sections in it.
+                section.set_implicit(true);
+                section.decor_mut().set_prefix(format!("{comments}\n"));
+                toml_edit::Item::Table(section)
+            };
+            table = table
+                .entry(key)
+                .or_insert_with(new)
+                .as_table_like_mut()
+                .with_context(|| format!("{key} is not a section"))?;
+        }
+        match table.get_mut(last).and_then(|item| item.as_value_mut()) {
+            // Keeps a comment that follows the old value.
+            Some(old) => {
+                let decor = old.decor().clone();
+                *old = value;
+                *old.decor_mut() = decor;
+            }
+            None => {
+                table.insert(last, toml_edit::Item::Value(value));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Takes one setting out of the file, which brings back its default.
+pub fn remove(path: &Path, keys: &[&str]) -> Result<()> {
+    edit(path, |document| {
+        let (last, parents) = keys.split_last().context("a setting needs a name")?;
+        let mut table: &mut dyn toml_edit::TableLike = document.as_table_mut();
+        for key in parents {
+            let Some(section) = table.get_mut(key).and_then(|item| item.as_table_like_mut()) else {
+                return Ok(());
+            };
+            table = section;
+        }
+        table.remove(last);
+        Ok(())
+    })
+}
+
+fn edit(path: &Path, change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>) -> Result<()> {
     ensure_file(path)?;
     let text = fs::read_to_string(path)?;
     let mut document: toml_edit::DocumentMut = text.parse().context("the settings file has a mistake")?;
-    let (last, parents) = keys.split_last().context("a setting needs a name")?;
-    let mut table: &mut dyn toml_edit::TableLike = document.as_table_mut();
-    for key in parents {
-        table = table
-            .entry(key)
-            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
-            .as_table_like_mut()
-            .with_context(|| format!("{key} is not a section"))?;
-    }
-    match table.get_mut(last).and_then(|item| item.as_value_mut()) {
-        // Keeps a comment that follows the old value.
-        Some(old) => {
-            let decor = old.decor().clone();
-            *old = value;
-            *old.decor_mut() = decor;
-        }
-        None => {
-            table.insert(last, toml_edit::Item::Value(value));
-        }
-    }
+    change(&mut document)?;
     let temporary = path.with_extension("toml.tmp");
     fs::write(&temporary, document.to_string())?;
     // Follow a symlink, so a settings file kept in a dotfiles repo stays there.
@@ -376,6 +472,50 @@ mod tests {
         fs::write(&path, "theme = \"A\" # mine\n[font]\nsize = 10\n").unwrap();
         save(&path, &["theme"], "B".into()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "theme = \"B\" # mine\n[font]\nsize = 10\n");
+    }
+
+    #[test]
+    fn blur_was_once_on_or_off() {
+        let blur = |text: &str| Config::parse(&format!("[window]\nblur = {text}")).map(|c| c.window.blur);
+        assert_eq!(blur("true").unwrap(), Config::default().window.blur);
+        assert_eq!(blur("false").unwrap(), 0.0);
+        assert_eq!(blur("0.25").unwrap(), 0.25);
+        assert_eq!(blur("1").unwrap(), 1.0);
+        assert_eq!(blur("20").unwrap(), 1.0);
+        assert!(blur("\"much\"").unwrap_err().to_string().contains("a number from 0 to 1"));
+    }
+
+    #[test]
+    fn colours_are_kept_for_each_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let (red, blue) = (Color::new(255, 0, 0), Color::new(0, 0, 255));
+        save(&path, &["colors", "Rain Blue", "background"], red.to_string().into()).unwrap();
+        save(&path, &["colors", "Rain Blue", "bright_red"], blue.to_string().into()).unwrap();
+        save(&path, &["colors", "Nord", "accent"], blue.to_string().into()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let added = "\n[colors.\"Rain Blue\"]\nbackground = \"#ff0000\"\nbright_red = \"#0000ff\"\n\n\
+            [colors.Nord]\naccent = \"#0000ff\"\n";
+        assert_eq!(text, format!("{TEMPLATE}{added}"));
+
+        let mut expected = Config::default();
+        expected.set_color("Rain Blue", Part::Background, Some(red));
+        expected.set_color("Rain Blue", Part::Ansi(9), Some(blue));
+        expected.set_color("Nord", Part::Accent, Some(blue));
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config, expected);
+        assert_eq!(config.changes_to("rain blue").unwrap().0, "Rain Blue");
+        assert!(config.changes_to("Rain").is_none());
+
+        remove(&path, &["colors", "Rain Blue", "background"]).unwrap();
+        remove(&path, &["colors", "Dracula", "background"]).unwrap();
+        expected.set_color("Rain Blue", Part::Background, None);
+        assert_eq!(Config::load(&path).unwrap(), expected);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(TEMPLATE) && !text.contains("background = \"#ff0000\""), "{text}");
+
+        let error = Config::parse("[colors.Nord]\naccent = \"teal\"").unwrap_err().to_string();
+        assert!(error.contains("\"teal\" is not a colour"), "{error}");
     }
 
     #[test]

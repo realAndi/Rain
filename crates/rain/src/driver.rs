@@ -22,6 +22,9 @@
 //! RAIN_SECURE=1 lets a password prompt switch on secure keyboard entry, as if
 //! the window had the focus. That holds for the whole Mac.
 //!
+//! RAIN_UPDATES says where to look for updates: `github`, or the address of a
+//! file like GitHub's. Without it, Rain doesn't look for any.
+//!
 //! RAIN_AT=x,y shows the window there, without giving it the focus, for looking
 //! at what macOS draws: glass, blur and transparency aren't in `shot` images.
 

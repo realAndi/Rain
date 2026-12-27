@@ -3,7 +3,7 @@
 use std::{collections::HashMap, ops::Range};
 
 use gpui::{
-    Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle, Hsla, Pixels,
+    Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle, Hsla, Pixels, Role,
     ScrollStrategy, StyledText, Subscription, UniformListScrollHandle, Window, div, prelude::*, px,
     uniform_list,
 };
@@ -21,6 +21,8 @@ const ROW: f32 = 32.0;
 const ROWS: usize = 11;
 /// The search field and the margins around the rows.
 const AROUND_ROWS: f32 = 62.0;
+/// The line below the themes.
+const FOOTER: f32 = 38.0;
 
 #[derive(Clone)]
 pub enum Choice {
@@ -34,6 +36,8 @@ pub enum PaletteEvent {
     /// The selection moved, which previews a theme or font.
     Selected(Choice),
     Confirmed(Choice),
+    /// The same, and to go on to change its colours.
+    Customized(Choice),
     Dismissed,
 }
 
@@ -128,11 +132,44 @@ impl Palette {
         cx.emit(self.choice().map_or(PaletteEvent::Dismissed, PaletteEvent::Confirmed));
     }
 
+    fn has_themes(&self) -> bool {
+        matches!(self.items.first(), Some(Item { choice: Choice::Theme(_), .. }))
+    }
+
+    fn customize(&mut self, cx: &mut Context<Self>) {
+        if let Some(choice @ Choice::Theme(_)) = self.choice() {
+            cx.emit(PaletteEvent::Customized(choice));
+        }
+    }
+
+    /// Below the themes: the way to change the selected one.
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let ui = cx.global::<Settings>().ui;
+        let label = "Use it and change its colours or blur";
+        div().h(px(FOOTER)).px(px(7.0)).border_t_1().border_color(hsla(ui.text).opacity(0.1)).child(
+            div()
+                .id("customize")
+                .role(Role::Button)
+                .aria_label(label)
+                .h_full()
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(12.5))
+                .text_color(dim_color(ui))
+                .hover(|footer| footer.text_color(hsla(ui.text)))
+                .on_click(cx.listener(|palette, _, _, cx| palette.customize(cx)))
+                .child(label)
+                .child("⌘⏎"),
+        )
+    }
+
     fn swatches(&mut self, name: &str, cx: &App) -> Option<impl IntoElement + use<>> {
         let theme = self
             .themes
             .entry(name.to_owned())
-            .or_insert_with(|| cx.global::<Settings>().library.get(name).ok())
+            .or_insert_with(|| cx.global::<Settings>().theme_named(name).ok())
             .as_ref()?;
         let dots = theme.ansi[1..7]
             .iter()
@@ -218,7 +255,9 @@ pub fn highlighted(text: &str, matched: &[u32], color: Hsla) -> StyledText {
 impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.shown.len();
-        let rows = ((self.room - px(AROUND_ROWS)) / px(ROW)).clamp(2.0, ROWS as f32) as usize;
+        let footer = self.has_themes().then(|| self.render_footer(cx).into_any_element());
+        let around = AROUND_ROWS + if footer.is_some() { FOOTER } else { 0.0 };
+        let rows = ((self.room - px(around)) / px(ROW)).clamp(2.0, ROWS as f32) as usize;
         let list = uniform_list(
             "palette",
             count,
@@ -241,6 +280,7 @@ impl Render for Palette {
             .on_action(cx.listener(|p, _: &SelectNext, _, cx| p.select(1, cx)))
             .on_action(cx.listener(|p, _: &SelectPrevious, _, cx| p.select(-1, cx)))
             .on_action(cx.listener(|p, _: &Confirm, _, cx| p.confirm(cx)))
+            .on_action(cx.listener(|p, _: &Customize, _, cx| p.customize(cx)))
             .on_action(cx.listener(|_, _: &Dismiss, _, cx| cx.emit(PaletteEvent::Dismissed)))
             .child(
                 div()
@@ -267,7 +307,8 @@ impl Render for Palette {
                             .into_any_element()
                     } else {
                         list.into_any_element()
-                    })),
+                    }))
+                    .children(footer),
             )
     }
 }

@@ -8,13 +8,14 @@ use std::{
 
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, EntityId, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, PlatformInput, SharedString,
+    FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, PlatformInput, Role, SharedString,
     Subscription, Task, Window, WindowId, canvas, div, prelude::*, px, relative,
 };
 use rain_theme::{Theme, config};
 
 use crate::{
     actions::*,
+    blur::Blur,
     closing::{self, Closing},
     fonts,
     glass::{self, Glass},
@@ -27,6 +28,7 @@ use crate::{
     settings_tab::{SettingsEvent, SettingsTab},
     splits::{Axis, Direction, Divider, Splits},
     strip::{Kind, Place, Shown, Strip},
+    update::{self, Updates},
 };
 
 pub const TITLE_BAR: f32 = 32.0;
@@ -145,6 +147,7 @@ pub struct Workspace {
     area: Bounds<Pixels>,
     strip: Strip,
     tabs_glass: Option<Glass>,
+    blur: Option<Blur>,
     /// Whether macOS was last told that the theme is dark.
     dark: Option<bool>,
     /// Whether macOS itself was dark when last checked.
@@ -172,6 +175,7 @@ impl Workspace {
             area: Bounds::default(),
             strip: Strip::new(glass::is_motion_unwanted()),
             tabs_glass: None,
+            blur: None,
             dark: None,
             system_dark: settings::system_is_dark(cx),
             placed: window.window_bounds().get_bounds(),
@@ -200,6 +204,7 @@ impl Workspace {
         })
         .detach();
         cx.observe_global::<Settings>(|_, cx| cx.notify()).detach();
+        cx.observe_global::<Updates>(|_, cx| cx.notify()).detach();
         cx.observe_window_bounds(window, Self::window_moved).detach();
         // Right away as well, so windows are known in the order they opened.
         reopen::remember(workspace.id, workspace.saved(cx), cx);
@@ -666,7 +671,7 @@ impl Workspace {
             }
             PaletteEvent::Selected(_) => {}
             PaletteEvent::Dismissed => self.dismiss(window, cx),
-            PaletteEvent::Confirmed(choice) => {
+            PaletteEvent::Confirmed(choice) | PaletteEvent::Customized(choice) => {
                 let dark = self.overlay.as_ref().is_some_and(|overlay| overlay.dark);
                 self.dismiss(window, cx);
                 match choice.clone() {
@@ -682,6 +687,12 @@ impl Workspace {
                         }
                     }
                     Choice::Command(action) => window.dispatch_action(action.boxed_clone(), cx),
+                }
+                if matches!(event, PaletteEvent::Customized(_)) {
+                    self.open_settings(&OpenSettings, window, cx);
+                    if let Some(Tab::Settings(settings)) = self.tabs.get(self.active) {
+                        settings.update(cx, |settings, cx| settings.show_colors(cx));
+                    }
                 }
             }
         }
@@ -789,6 +800,14 @@ impl Workspace {
             at
         });
         self.activate(index, window, cx);
+    }
+
+    fn check_for_updates(&mut self, _: &CheckForUpdates, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(&OpenSettings, window, cx);
+        if let Some(Tab::Settings(settings)) = self.tabs.get(self.active) {
+            settings.update(cx, |settings, cx| settings.show_updates(cx));
+        }
+        update::look_now(cx);
     }
 
     fn open_settings_file(&mut self, _: &OpenSettingsFile, _: &mut Window, cx: &mut Context<Self>) {
@@ -1015,7 +1034,25 @@ impl Workspace {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(dim_color(ui))
             .when(rang, |title| title.child(bell(cx)))
-            .child(div().min_w_0().truncate().child(SharedString::from(title)));
+            .child(div().flex_1().min_w_0().truncate().child(SharedString::from(title)))
+            .children(cx.global::<Updates>().ready().map(|version| {
+                let label = format!("Restart Rain to update it to {version}");
+                div()
+                    .id("update")
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .flex_none()
+                    .occlude()
+                    .px(px(9.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .text_size(px(11.5))
+                    .text_color(hsla(ui.text))
+                    .bg(hsla(ui.accent).opacity(0.22))
+                    .hover(|button| button.bg(hsla(ui.accent).opacity(0.36)))
+                    .on_click(|_, _, cx| update::restart(cx))
+                    .child("Restart to update")
+            }));
         let tabs = if self.strip.is_needed(Instant::now()) {
             Some(self.render_tabs(window, cx))
         } else {
@@ -1202,7 +1239,7 @@ fn shortcut(binding: &gpui::KeyBinding) -> String {
 }
 
 fn preview(name: &str, cx: &mut App) {
-    let theme = cx.global::<Settings>().library.get(name);
+    let theme = cx.global::<Settings>().theme_named(name);
     if let Ok(theme) = theme {
         cx.update_global::<Settings, _>(|settings, _| settings.set_theme(theme));
     }
@@ -1213,6 +1250,7 @@ impl Render for Workspace {
         let settings = cx.global::<Settings>();
         let background = settings.window_color();
         settings::apply_window_background(settings, window);
+        Blur::sync(&mut self.blur, settings, window);
         let dark = settings.theme.is_dark();
         if self.dark.replace(dark) != Some(dark) {
             // Not while drawing: it makes macOS ask the app for things.
@@ -1302,6 +1340,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::search_history))
             .on_action(cx.listener(Self::show_commands))
             .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(Self::check_for_updates))
             .on_action(cx.listener(Self::open_settings_file))
             .child(self.render_top(window, cx))
             .child(self.render_panes(cx))

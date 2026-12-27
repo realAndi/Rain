@@ -109,6 +109,14 @@ no command runs again. Started from a shell, as with `cargo run`, Rain opens onl
 that shell's directory and keeps the rest for the next ordinary start. "Reopen
 tabs" and "Ask before closing" in the settings turn these two off.
 
+**Updates** come from this project's [releases](https://github.com/realAndi/Rain/releases).
+Rain looks for one when it starts and every six hours, and downloads it. It uses
+only what is signed by Rain's author and newer than what you have. A button in the
+title bar restarts Rain with it, and otherwise it takes over when you quit: Rain
+never restarts by itself. "Automatic updates" in the settings turns this off, and
+"Check for Updates…" in the menu looks right away. Your own builds stay as they
+are, and version 0.1.0 can't update itself yet.
+
 **Tabs** are in a row below the title and share it equally. With only one, the
 row is hidden. Drag one to move it. Their movement follows "Reduce motion" in
 macOS's settings.
@@ -130,12 +138,18 @@ variables. Rain applies it when you save. Themes are found in:
 - the 17 built into Rain. Six are its own: Rain, Rain Blue and Rain Cherry, each
   with a light partner called Day
 
+**Colours** of any theme can be changed, under Theme in the settings or with `⌘⏎` in
+the list of themes. Click one, then use the picker or type its code. Your changes
+are kept for each theme, under `[colors]` in the settings file. The theme's own
+file stays as it is, and "Reset" goes back to it.
+
 The list (`⌘⇧T`) leaves out those of Ghostty's themes that look the same as
 another one. They still work if you name them in the settings file.
 
 The window is slightly see-through, and its panels are Liquid Glass on macOS 26
-and later. `opacity`, `blur` and `glass` under `[window]` change that. Rain turns
-solid when macOS is set to reduce transparency.
+and later. `opacity`, `blur` and `glass` under `[window]` change that. `blur` is an
+amount from 0 to 1; `true` and `false` from before still work. Rain turns solid
+when macOS is set to reduce transparency.
 
 ## How it fits together
 
@@ -166,6 +180,27 @@ To check the interface without clicking, build with `--features driver`. It play
 a script in a hidden window and saves screenshots; see `crates/rain/src/driver.rs`.
 Glass and blur are drawn by macOS, so checking those takes `RAIN_AT` and a real
 screen capture.
+
+GitHub runs the tests and builds the app after every push.
+
+### Making a release
+
+1. Raise the version in `Cargo.toml` and run `cargo check`, which updates
+   `Cargo.lock`. Commit both. The text below the commit's title becomes the text
+   of the release.
+2. `git tag v0.2.0 && git push origin main v0.2.0`, with that version
+
+GitHub then tests, builds, signs and publishes it, and every Rain updates itself.
+Signing needs two secrets in the repository's settings:
+
+- `DEVELOPER_ID_P12`, the Developer ID Application certificate with its key,
+  exported from Keychain Access: `base64 -i certificate.p12 | gh secret set DEVELOPER_ID_P12`
+- `DEVELOPER_ID_PASSWORD`, the password chosen for that file:
+  `gh secret set DEVELOPER_ID_PASSWORD`
+
+A renewed certificate works as long as it is from the same team, which
+`assets/signed-by-rain.req` names. `./scripts/bundle.sh --release` makes the same
+zip on a Mac that has the certificate.
 
 ## Not there yet
 
