@@ -4209,7 +4209,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rain"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -4236,7 +4236,7 @@ dependencies = [
 
 [[package]]
 name = "rain-suggest"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "log",
@@ -4250,7 +4250,7 @@ dependencies = [
 
 [[package]]
 name = "rain-term"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4267,7 +4267,7 @@ dependencies = [
 
 [[package]]
 name = "rain-theme"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "serde",
