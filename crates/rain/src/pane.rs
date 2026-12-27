@@ -148,6 +148,8 @@ pub struct Pane {
     /// it last did.
     pub strayed: Pixels,
     pub strayed_at: Instant,
+    /// Something was typed since the pane was last empty.
+    typed_here: bool,
     /// There is output that came after the view left the end.
     pub unseen: bool,
     /// Where the scroll bar is held, while it is being dragged.
@@ -325,6 +327,7 @@ impl Pane {
             last_total: px(0.0),
             strayed: px(0.0),
             strayed_at: Instant::now(),
+            typed_here: false,
             unseen: false,
             scroll_grip: None,
             near_scrollbar: false,
@@ -821,6 +824,7 @@ impl Pane {
             return false;
         }
         self.session.text(text);
+        self.typed_here = true;
         self.scroll = px(0.0);
         self.selection = None;
         cx.notify();
@@ -1348,6 +1352,7 @@ impl Pane {
             self.edited(cx);
         } else {
             self.session.paste(&text);
+            self.typed_here = true;
             self.scroll = px(0.0);
             cx.notify();
         }
@@ -1371,6 +1376,7 @@ impl Pane {
             self.edited(cx);
         } else {
             self.session.paste(&text);
+            self.typed_here = true;
             self.scroll = px(0.0);
             cx.notify();
         }
@@ -1390,6 +1396,7 @@ impl Pane {
 
     fn clear_blocks(&mut self, _: &ClearBlocks, _: &mut Window, cx: &mut Context<Self>) {
         self.session.clear_blocks();
+        self.typed_here = false;
         self.after_output(cx);
     }
 
@@ -2028,19 +2035,38 @@ impl Pane {
 
     /// Whether nothing is in the pane but the place to type.
     pub fn is_empty(&mut self) -> bool {
+        let ready = if self.session.is_standard() {
+            self.session.current_command().is_none()
+        } else {
+            self.shows_editor()
+        };
+        ready && !self.has_output()
+    }
+
+    /// Whether there is something to read.
+    fn has_output(&mut self) -> bool {
         if !self.session.is_standard() {
             // Startup output stays hidden unless there is something to read.
-            return self.shows_editor()
-                && self.blocks.placed.is_empty()
-                && self.session.blocks().iter().all(|block| block.is_startup());
+            return !self.blocks.placed.is_empty()
+                || !self.session.blocks().iter().all(|block| block.is_startup());
         }
         // Prompts can take a few lines.
         const PROMPT: usize = 3;
-        self.session.current_command().is_none()
-            && self.session.running_mut().is_some_and(|block| {
-                let screen = &mut block.screen;
-                !screen.is_alternate() && screen.scrollback_rows() == 0 && screen.content_rows(true) <= PROMPT
-            })
+        self.session.running_mut().is_none_or(|block| {
+            let screen = &mut block.screen;
+            screen.is_alternate() || screen.scrollback_rows() > 0 || screen.content_rows(true) > PROMPT
+        })
+    }
+
+    /// Whether to draw the drop. It goes when typing starts and doesn't come back
+    /// when the text is deleted, only once there was output and it was cleared.
+    pub fn shows_drop(&mut self) -> bool {
+        if !self.typed().is_empty() || !self.editor.is_empty() {
+            self.typed_here = true;
+        } else if self.has_output() {
+            self.typed_here = false;
+        }
+        !self.typed_here && self.is_empty()
     }
 
     /// The tips are for a first look, not for every new pane.

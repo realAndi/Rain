@@ -101,8 +101,8 @@ pub struct BlocksLayout {
     pub extents: Vec<Extent>,
     /// When an animated image shows its next frame, on the pane's clock.
     pub next_frame: Option<u64>,
-    /// Nothing is there but the place to type.
-    pub empty: bool,
+    /// The drop is drawn, because nothing is there yet.
+    pub drop: bool,
 }
 
 impl BlocksLayout {
@@ -167,7 +167,7 @@ impl Pane {
             layout.scrollbar = Scrollbar::new(layout.bounds, layout.total, self.scroll);
         }
         self.blocks = layout;
-        self.blocks.empty = self.is_empty();
+        self.blocks.drop = self.shows_drop();
     }
 
     fn place_fullscreen(&mut self, layout: &mut BlocksLayout, rows: u16) {
@@ -500,7 +500,7 @@ pub fn label(
 
 impl Painter {
     fn paint(&mut self, pane: &Entity<Pane>, window: &mut Window, cx: &mut App) {
-        if self.layout.empty {
+        if self.layout.drop {
             let tips = pane.update(cx, |pane, _| pane.shows_tips());
             let text = hsla(cx.global::<Settings>().ui.text);
             watermark::paint(self.layout.bounds, tips, text, &self.metrics, window, cx);
