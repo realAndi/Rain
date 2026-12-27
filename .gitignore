@@ -2,3 +2,5 @@
 /vendor
 /dist
 .DS_Store
+# Certificates for signing
+*.p12
