@@ -1,4 +1,4 @@
-<img src="assets/icon/Rain.png" width="128" alt="Rain's icon: an amber drop with a prompt in it">
+<img src="assets/icon/Rain.png" width="128" alt="Rain's icon: a blue drop with a prompt in it">
 
 # Rain
 

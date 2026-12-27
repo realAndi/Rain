@@ -67,19 +67,20 @@ for (x, y, length, alpha) in small ? [] : [
     context.strokePath()
 }
 let glow = CGGradient(
-    colorsSpace: space, colors: [color(0xe3b76b, 0.34), color(0xe3b76b, 0)] as CFArray, locations: [0, 1])!
+    colorsSpace: space, colors: [color(0x4fc3ff, 0.30), color(0x4fc3ff, 0)] as CFArray, locations: [0, 1])!
 context.drawRadialGradient(
     glow, startCenter: CGPoint(x: 512, y: 440), startRadius: 0, endCenter: CGPoint(x: 512, y: 440), endRadius: 400,
     options: [])
 let (bottom, height) = small ? (178.0, 690.0) : (232.0, 560.0)
-fill(drop(x: 512, bottom: bottom, height: height), 0xf6d79a, 0xd79a45)
+// Halfway down it is 4fc3ff, the accent of the theme Rain Blue.
+fill(drop(x: 512, bottom: bottom, height: height), 0x7cd4ff, 0x22b2ff)
 
 // The prompt, in the middle of the round part.
 let unit = height * 0.33 / 100
 func inDrop(_ x: Double, _ y: Double) -> CGPoint {
     CGPoint(x: 512 + x * unit, y: bottom + (100 + y) * unit)
 }
-context.setStrokeColor(color(0x1a1408))
+context.setStrokeColor(color(0x06141d))
 context.setLineWidth((small ? 21 : 16) * unit)
 context.setLineCap(.round)
 context.setLineJoin(.round)
