@@ -502,7 +502,8 @@ impl Painter {
     fn paint(&mut self, pane: &Entity<Pane>, window: &mut Window, cx: &mut App) {
         if self.layout.empty {
             let tips = pane.update(cx, |pane, _| pane.shows_tips());
-            watermark::paint(self.layout.bounds, tips, hsla(cx.global::<Settings>().ui.text), window);
+            let text = hsla(cx.global::<Settings>().ui.text);
+            watermark::paint(self.layout.bounds, tips, text, &self.metrics, window, cx);
         }
         let placed = std::mem::take(&mut self.layout.placed);
         // A see-through window can't hide text under the bar of a long block,
