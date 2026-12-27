@@ -188,19 +188,15 @@ GitHub runs the tests and builds the app after every push.
 1. Raise the version in `Cargo.toml` and run `cargo check`, which updates
    `Cargo.lock`. Commit both. The text below the commit's title becomes the text
    of the release.
-2. `git tag v0.2.0 && git push origin main v0.2.0`, with that version
+2. `git tag v0.3.0 && git push origin main v0.3.0`, with that version
+3. `./scripts/release.sh v0.3.0`
 
-GitHub then tests, builds, signs and publishes it, and every Rain updates itself.
-Signing needs two secrets in the repository's settings:
-
-- `DEVELOPER_ID_P12`, the Developer ID Application certificate with its key,
-  exported from Keychain Access: `base64 -i certificate.p12 | gh secret set DEVELOPER_ID_P12`
-- `DEVELOPER_ID_PASSWORD`, the password chosen for that file:
-  `gh secret set DEVELOPER_ID_PASSWORD`
-
-A renewed certificate works as long as it is from the same team, which
-`assets/signed-by-rain.req` names. `./scripts/bundle.sh --release` makes the same
-zip on a Mac that has the certificate.
+The script tests, builds, signs and publishes a fresh copy of the tag, and every
+Rain updates itself to it. It needs the [GitHub CLI](https://cli.github.com) and,
+in your keychain, a Developer ID Application certificate from the team that
+`assets/signed-by-rain.req` names. Releases aren't made on GitHub, so that the key
+to sign them stays on one Mac: getting into the GitHub account isn't enough to
+send out an update.
 
 ## Not there yet
 
