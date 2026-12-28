@@ -48,6 +48,10 @@ use crate::{
 /// How long the menu waits for zsh before showing what Rain knows itself.
 const NATIVE_WAIT: Duration = Duration::from_millis(160);
 const BLINK: Duration = Duration::from_millis(530);
+/// How long output is handled before keys and drawing get their turn, and how
+/// much of it at once. That much takes a fraction of a millisecond.
+const TURN: Duration = Duration::from_millis(2);
+const PIECE: usize = 64 * 1024;
 /// Commands slower than this say when they finish, if Rain isn't in front.
 const WORTH_NOTIFYING: Duration = Duration::from_secs(10);
 const MENU_ROW: f32 = 26.0;
@@ -246,25 +250,30 @@ impl Pane {
 
     pub fn new(session: Session, output: Output, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let read = cx.spawn(async move |this, cx| {
-            while let Some(first) = output.next().await {
-                let updated = this.update(cx, |pane, cx| {
-                    let started = Instant::now();
-                    let mut next = Some(first);
-                    while let Some(bytes) = next.take().or_else(|| output.ready()) {
-                        if let Err(error) = pane.session.feed(&bytes) {
-                            log::error!("could not handle output: {error:#}");
+            while let Some(mut bytes) = output.next().await {
+                let mut done = 0;
+                while done < bytes.len() {
+                    let updated = this.update(cx, |pane, cx| {
+                        let started = Instant::now();
+                        // Leave time for keys and drawing while output pours in.
+                        while started.elapsed() < TURN {
+                            if done == bytes.len() {
+                                let Some(more) = output.ready() else { break };
+                                (bytes, done) = (more, 0);
+                            }
+                            let piece = &bytes[done..bytes.len().min(done + PIECE)];
+                            done += piece.len();
+                            if let Err(error) = pane.session.feed(piece) {
+                                log::error!("could not handle output: {error:#}");
+                            }
                         }
-                        // Leave time to draw while output pours in.
-                        if started.elapsed() > Duration::from_millis(6) {
-                            break;
-                        }
+                        pane.after_output(cx);
+                    });
+                    if updated.is_err() {
+                        return;
                     }
-                    pane.after_output(cx);
-                });
-                if updated.is_err() {
-                    return;
+                    let_others_run().await;
                 }
-                let_others_run().await;
             }
             let _ = this.update(cx, |_, cx| cx.emit(PaneEvent::Exited));
         });
@@ -273,6 +282,10 @@ impl Pane {
                 cx.background_executor().timer(BLINK).await;
                 let alive = this.update(cx, |pane, cx| {
                     pane.blink = !pane.blink;
+                    // Reading old output unpacks it again.
+                    if pane.scroll <= px(0.0) {
+                        pane.session.pack(TURN);
+                    }
                     // In the background, only a running command has something new
                     // to show: how long it has taken.
                     if cx.active_window().is_some() || pane.is_running() {

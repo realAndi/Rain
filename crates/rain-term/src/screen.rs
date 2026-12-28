@@ -22,7 +22,7 @@ use libghostty_vt::{
     selection::Selection,
     snapshot::Decoder,
     style::{StyleColor, Underline},
-    terminal::{CursorStyle, ScrollViewport},
+    terminal::{CompressionActivity, CompressionMode, CompressionResult, CursorStyle, ScrollViewport},
 };
 
 /// The memory pictures may take up, in one screen and in a whole session.
@@ -288,7 +288,15 @@ struct Live {
     image_iter: ImageIterator<'static>,
     /// Rows of the current viewport, kept while Ghostty reports them clean.
     cache: Vec<Arc<Row>>,
+    /// How many of them are above the viewport.
+    above: usize,
+    /// The state of the scrollback in which there was nothing left to pack.
+    packed: Option<CompressionActivity>,
 }
+
+/// Rows above the last screenful that are read along with it, so that a view
+/// which starts a little higher doesn't have to move the viewport.
+const ABOVE: u16 = 2;
 
 enum State {
     Awake(Box<Live>),
@@ -375,10 +383,12 @@ impl Live {
             cell_iter: CellIterator::new()?,
             image_iter: ImageIterator::new()?,
             cache: Vec::new(),
+            above: 0,
+            packed: None,
         };
         // Scrolling by pixels can show part of a row at both ends, which is one
         // or two more than the terminal has.
-        live.render.set_overscan(Some(Overscan { above: 0, below: 2 }))?;
+        live.render.set_overscan(Some(Overscan { above: ABOVE as _, below: 2 }))?;
         live.apply_colors(colors)?;
         Ok(live)
     }
@@ -406,7 +416,7 @@ impl Live {
         self.terminal.scroll_viewport(ScrollViewport::Bottom)?;
         self.refresh()?;
         let scrollback = self.scrollback_rows();
-        let text = self.cache.iter().rposition(|row| !row.is_blank()).map_or(0, |row| row + 1);
+        let text = self.cache[self.above..].iter().rposition(|row| !row.is_blank()).map_or(0, |row| row + 1);
 
         let snapshot = self.render.update(&self.terminal)?;
         let mut images = self.image_iter.update(&snapshot)?;
@@ -426,7 +436,9 @@ impl Live {
     fn refresh(&mut self) -> Result<()> {
         let snapshot = self.render.update(&self.terminal)?;
         let dirty = snapshot.dirty()?;
-        let height = usize::from(snapshot.rows()?) + usize::from(snapshot.overscan()?.below);
+        let overscan = snapshot.overscan()?;
+        self.above = usize::from(overscan.above);
+        let height = self.above + usize::from(snapshot.rows()?) + usize::from(overscan.below);
         let rebuild = self.cache.len() != height || dirty == Dirty::Full;
         if !rebuild && dirty == Dirty::Clean {
             return Ok(());
@@ -454,14 +466,15 @@ impl Live {
     fn view(&mut self, size: Size, first: usize, count: usize) -> Result<View> {
         // The viewport can't start below the active area, so the rows asked
         // for may begin partway down it.
-        let top = first.min(self.scrollback_rows());
-        if top == self.scrollback_rows() {
+        let scrollback = self.scrollback_rows();
+        let top = if first + usize::from(ABOVE) >= scrollback { scrollback } else { first };
+        if top == scrollback {
             self.terminal.scroll_viewport(ScrollViewport::Bottom)?;
         } else {
             self.terminal.scroll_viewport(ScrollViewport::Row(top))?;
         }
         self.refresh()?;
-        let skip = first - top;
+        let skip = first + self.above - top;
         let rows = self.cache.iter().skip(skip).take(count).cloned().collect();
 
         let snapshot = self.render.update(&self.terminal)?;
@@ -486,7 +499,8 @@ impl Live {
                 key,
                 size: whole,
                 x: placement.viewport_col()? * cell.0 + placement.cell_offset_x()? as i32,
-                y: (placement.viewport_row()? - skip as i32) * cell.1 + placement.cell_offset_y()? as i32,
+                y: (placement.viewport_row()? + top as i32 - first as i32) * cell.1
+                    + placement.cell_offset_y()? as i32,
                 width: placement.pixel_width()?,
                 height: placement.pixel_height()?,
                 source: [
@@ -543,6 +557,22 @@ impl Screen {
             Ok(None) => {}
             Err(error) => log::warn!("could not pack a screen away: {error}"),
         }
+    }
+
+    /// Packs some of what has scrolled off the top, which the engine unpacks
+    /// when it is needed. Returns whether there is more to do.
+    pub fn pack(&mut self) -> bool {
+        let State::Awake(live) = &mut self.state else { return false };
+        let Ok(now) = live.terminal.compression_activity() else { return false };
+        if live.packed == Some(now) {
+            return false;
+        }
+        let more =
+            matches!(live.terminal.compress(CompressionMode::Incremental), Ok(CompressionResult::Pending));
+        if !more {
+            live.packed = live.terminal.compression_activity().ok();
+        }
+        more
     }
 
     pub fn is_asleep(&self) -> bool {
@@ -1190,6 +1220,29 @@ pub(crate) mod tests {
         assert_eq!(plain(&screen.view(last, 1).unwrap()), ["new 9"]);
     }
 
+    /// Drawing measures the screen first, and mostly starts a row or two above
+    /// the last screenful.
+    #[test]
+    fn typing_only_reads_the_row_it_is_on() {
+        let lines: Vec<String> = (0..100).map(|n| format!("line {n}")).collect();
+        let mut screen = screen(&lines.join("\r\n"));
+        for above in 0..=usize::from(ABOVE) {
+            let first = screen.scrollback_rows() - above;
+            let draw = |screen: &mut Screen| {
+                screen.content_rows(true);
+                screen.view(first, 6 + above).unwrap().rows
+            };
+            let before = draw(&mut screen);
+            assert_eq!(plain(&View { rows: before.clone(), ..View::default() })[..], lines[first..]);
+            screen.write(b"x\x08");
+            let after = draw(&mut screen);
+            let last = after.len() - 1;
+            assert!((0..last).all(|row| Arc::ptr_eq(&before[row], &after[row])), "{above} rows above");
+            assert_eq!(plain(&View { rows: after, ..View::default() })[last], "line 99x");
+            screen.write(b" \x08");
+        }
+    }
+
     #[test]
     fn runs_split_on_style_and_width() {
         let mut screen = screen("ab \x1b[1mcd\x1b[0m 世 e\x1b[41m  \x1b[0m");
@@ -1231,6 +1284,13 @@ pub(crate) mod tests {
         assert_eq!(first_pixels(&mut screen)[..4], [0, 0, 255, 255]);
         // Seen from the second row, the image starts at the top.
         assert_eq!(screen.view(1, 5).unwrap().images[0].y, 0);
+        // The same with rows above the last screenful.
+        screen.write(b"\r\n\n\n\n");
+        let above = screen.scrollback_rows();
+        assert_eq!(above, 2);
+        for first in 0..=above {
+            assert_eq!(screen.view(first, 6).unwrap().images[0].y, 20 - 20 * first as i32);
+        }
     }
 
     #[test]
@@ -1405,6 +1465,33 @@ pub(crate) mod tests {
         screen.sleep();
         screen.resize(Size { cols: 5, ..SIZE }).unwrap();
         assert!(screen.content_rows(false) > rows);
+    }
+
+    #[test]
+    fn packed_scrollback_reads_the_same() {
+        let bytes =
+            |screen: &Screen| screen.terminal().unwrap().memory_usage().unwrap().primary.resident_bytes;
+        let lines: String = (0..20_000).map(|n| format!("\x1b[3{}mline {n}\r\n", n % 8)).collect();
+        let mut screen = screen(&format!("{lines}x\x08"));
+        let (text, rows, before) = (screen.all_text().unwrap(), screen.content_rows(true), bytes(&screen));
+        let some = screen.view(5_000, 6).unwrap().rows;
+        while screen.pack() {}
+        assert!(bytes(&screen) < before / 2, "{} of {before} bytes are left", bytes(&screen));
+        assert!(!screen.pack(), "there is nothing left to do");
+
+        // Typing leaves it packed.
+        screen.write(b"x\x08");
+        screen.content_rows(true);
+        screen.view(rows - 6, 6).unwrap();
+        assert!(bytes(&screen) < before / 2);
+
+        assert_eq!(screen.view(5_000, 6).unwrap().rows, some);
+        assert_eq!(screen.find("line 12345").unwrap().len(), 1);
+        while screen.pack() {}
+        assert!(screen.all_text().unwrap() == text);
+        while screen.pack() {}
+        screen.sleep();
+        assert!(screen.all_text().unwrap() == text);
     }
 
     #[test]

@@ -2,6 +2,8 @@
 
 mod actions;
 mod activity;
+#[cfg(feature = "bench")]
+mod bench;
 mod blocks;
 mod blur;
 mod closing;
@@ -361,6 +363,8 @@ fn open_window(saved: Option<SavedWindow>, cx: &mut App) -> Task<anyhow::Result<
     };
     #[cfg(feature = "driver")]
     let options = driver::hidden(options);
+    #[cfg(feature = "bench")]
+    let options = bench::hidden(options);
     cx.open_window(options, |window, cx| cx.new(|cx| Workspace::new(saved, window, cx)))
 }
 
@@ -374,7 +378,9 @@ fn open_first_windows(cx: &mut App) {
     let front = open_window(front, cx);
     #[cfg(feature = "driver")]
     driver::run(front, cx);
-    #[cfg(not(feature = "driver"))]
+    #[cfg(feature = "bench")]
+    bench::run(front, cx);
+    #[cfg(not(any(feature = "driver", feature = "bench")))]
     front.detach_and_log_err(cx);
 }
 
@@ -409,7 +415,7 @@ fn main() {
         })
         .detach();
         open_first_windows(cx);
-        if cfg!(not(feature = "driver")) {
+        if cfg!(not(any(feature = "driver", feature = "bench"))) {
             cx.activate(true);
         }
     });

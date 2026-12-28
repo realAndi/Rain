@@ -37,7 +37,9 @@ jobs:
       - name: Check the formatting
         run: cargo fmt --all --check
       - name: Look for mistakes
-        run: cargo clippy --workspace --all-targets --features rain/driver -- --deny warnings
+        run: |
+          cargo clippy --workspace --all-targets --features rain/driver -- --deny warnings
+          cargo clippy -p rain --features bench -- --deny warnings
       - name: Run the tests
         run: cargo test --workspace
 

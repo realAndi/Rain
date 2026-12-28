@@ -86,6 +86,9 @@ const ENTER_PAUSE: Duration = Duration::from_millis(100);
 /// A startup file that stops in the middle of a line for this long is asking
 /// something.
 const QUESTION_PAUSE: Duration = Duration::from_millis(700);
+/// A program that prints now and then shouldn't have its output packed each
+/// time.
+const PACK_PAUSE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BlockId(pub u64);
@@ -346,6 +349,23 @@ impl Session {
         };
         for block in self.blocks.iter_mut().filter(idle).take(4) {
             block.screen.sleep();
+        }
+    }
+
+    /// Packs what has scrolled off the top of screens that are awake, once
+    /// there has been no output for a while. Stops after about `limit`, and
+    /// goes on from there the next time.
+    pub fn pack(&mut self, limit: Duration) {
+        if self.last_output.elapsed() < PACK_PAUSE {
+            return;
+        }
+        let started = Instant::now();
+        for block in &mut self.blocks {
+            while block.screen.pack() {
+                if started.elapsed() >= limit {
+                    return;
+                }
+            }
         }
     }
 

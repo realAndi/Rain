@@ -89,8 +89,9 @@ file changes Rain's keys here too, and `"none"` leaves one to the shell. To swit
 commands in" under Typing in the settings. Open tabs follow at their next prompt.
 
 **Memory** stays small because each tab or split keeps its last 10,000 lines.
-"Lines kept" under Terminal in the settings changes that. Long output is cut off
-at the top while it runs, and older commands go as a whole. Pictures get up to
+"Lines kept" under Terminal in the settings changes that. After two seconds without
+output, what has scrolled away is packed. Long output is cut off at the top while it
+runs, and older commands go as a whole. Pictures get up to
 256 MB in each tab or split. After that, the oldest ones make room and leave
 their rows blank.
 
@@ -190,6 +191,9 @@ To check the interface without clicking, build with `--features driver`. It play
 a script in a hidden window and saves screenshots; see `crates/rain/src/driver.rs`.
 Glass and blur are drawn by macOS, so checking those takes `RAIN_AT` and a real
 screen capture.
+
+To see how fast Rain draws, run `cargo run --release --features bench`. It times
+frames and a flood of output in a hidden window; see `crates/rain/src/bench.rs`.
 
 GitHub runs the tests and builds the app after every push.
 

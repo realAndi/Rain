@@ -255,6 +255,8 @@ pub struct Metrics {
     pub cell: Pixels,
     pub line: Pixels,
     pub scale: f32,
+    /// The font may draw neighbouring characters as one.
+    pub ligatures: bool,
 }
 
 impl Metrics {
@@ -269,7 +271,7 @@ impl Metrics {
         let line = font_size * settings.config.font.line_height;
         // Whole device pixels keep rows sharp and free of seams.
         let line = px((f32::from(line) * scale).round() / scale);
-        Self { font, font_size, cell, line, scale }
+        Self { font, font_size, cell, line, scale, ligatures: settings.config.font.ligatures }
     }
 
     /// Cell size in device pixels, for programs that ask.

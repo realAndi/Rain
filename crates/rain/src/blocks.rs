@@ -757,9 +757,11 @@ impl Painter {
             }
         }
         self.matches(block, pane, window, cx);
-        for (index, row) in view.rows.iter().enumerate() {
-            paint::text(row, row_at(view.first + index), &self.metrics, window, cx);
-        }
+        window.paint_layer(|window| {
+            for (index, row) in view.rows.iter().enumerate() {
+                paint::text(row, row_at(view.first + index), &self.metrics, window, cx);
+            }
+        });
         self.images(block, false, pane, window, cx);
         if let Some(ghost) = pane.read(cx).line_ghost().map(str::to_owned) {
             self.ghost(block, &ghost, window, cx);

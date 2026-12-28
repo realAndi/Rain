@@ -34,3 +34,5 @@ tempfile.workspace = true
 # Runs Rain from a script in a hidden window and saves what it draws. For
 # checking changes to the interface; see src/driver.rs.
 driver = ["gpui/test-support", "gpui_platform/test-support"]
+# Times how long frames and floods of output take, then quits. See src/bench.rs.
+bench = []
