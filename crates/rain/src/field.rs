@@ -1,14 +1,15 @@
 //! A single-line text field, used by the palettes, the find bar and settings.
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, ElementInputHandler, EventEmitter, FocusHandle, Focusable,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, SharedString, TextAlign, TextRun, UnderlineStyle,
-    Window, canvas, div, fill, point, prelude::*, px, size,
+    App, Bounds, Context, ElementInputHandler, EventEmitter, FocusHandle, Focusable, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, SharedString, TextAlign, TextRun, UnderlineStyle, Window, canvas,
+    div, fill, point, prelude::*, px, size,
 };
 
 use crate::{
     actions::*,
     editor::{Editor, Motion},
+    outside,
     settings::{Settings, faint_color, hsla},
     text_input,
 };
@@ -92,7 +93,7 @@ impl Field {
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.editor.selected_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+            outside::copy(text.to_owned(), cx);
         }
     }
 
@@ -104,7 +105,7 @@ impl Field {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        if let Some(text) = outside::copied(cx) {
             self.editor.insert(&text.trim_end().replace(['\n', '\r'], " "));
             cx.emit(Changed);
             cx.notify();

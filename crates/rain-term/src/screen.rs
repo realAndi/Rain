@@ -3,7 +3,10 @@
 //! Rows are addressed from the top of the scrollback, so row 0 is the first
 //! line a command printed.
 
-use std::{sync::Arc, sync::Once};
+use std::{
+    ops::Range,
+    sync::{Arc, Once},
+};
 
 use anyhow::Result;
 use libghostty_vt::{
@@ -12,6 +15,7 @@ use libghostty_vt::{
     color::{Palette, Rgb},
     effect,
     fmt::{Format, Formatter},
+    grid_ref::GridRef,
     kitty::graphics::ImageFormat,
     mode::Mode,
     point::{Coordinate, Point},
@@ -271,6 +275,14 @@ pub struct View {
 pub struct Position {
     pub row: usize,
     pub col: u16,
+}
+
+/// A link in the text, with its first and last cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub address: String,
+    pub from: Position,
+    pub to: Position,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -887,25 +899,109 @@ impl Screen {
     }
 
     /// The link under a cell: an OSC 8 hyperlink, or a URL in the text.
-    pub fn link_at(&mut self, at: Position) -> Option<String> {
-        let cols = usize::from(self.size.cols);
-        let terminal = &self.live().terminal;
-        let point = Point::Screen(Coordinate { x: at.col, y: at.row as u32 });
-        let cell = terminal.grid_ref(point).ok()?;
-        let mut buffer = vec![0u8; 4096];
-        if let Ok(len) = cell.hyperlink_uri(&mut buffer)
-            && len > 0
-        {
-            return String::from_utf8(buffer[..len].to_vec()).ok();
+    pub fn link_at(&mut self, at: Position) -> Option<Link> {
+        let cols = self.size.cols;
+        let cells = Cells { terminal: &self.live().terminal, cols };
+        if let Some(address) = cells.hyperlink(at) {
+            let (before, after) =
+                cells.around(at, |at| (cells.hyperlink(at).as_ref() == Some(&address)).then_some(()));
+            let from = before.last().map_or(at, |(at, ())| *at);
+            let to = after.last().map_or(at, |(at, ())| *at);
+            return Some(Link { address, from, to });
         }
-        let line = terminal.select_line(cell).finish().ok()??;
-        let origin =
-            terminal.point_from_grid_ref(line.start(), libghostty_vt::point::Space::Screen).ok()??;
-        // Wide characters before the link shift this by a cell each, which
-        // only matters at the very edge of a URL.
-        let offset = (at.row - origin.y as usize) * cols + usize::from(at.col)
-            - usize::from(origin.x).min(usize::from(at.col));
-        url_at(&format_text(terminal, Some(line)).ok()?, offset)
+        let in_url = |at| cells.text(at).filter(|text| text.is_none_or(is_in_url));
+        let here = in_url(at)?;
+        let (mut found, after) = cells.around(at, in_url);
+        found.reverse();
+        let index = found.len();
+        found.push((at, here));
+        found.extend(after);
+        // The second half of a wide character has no text of its own.
+        let pointed = found[..=index].iter().filter(|(_, text)| text.is_some()).count().checked_sub(1)?;
+        let (places, word): (Vec<Position>, Vec<char>) =
+            found.into_iter().filter_map(|(at, text)| Some((at, text?))).unzip();
+        let url = url_in(&word).filter(|url| url.contains(&pointed))?;
+        let (from, last) = (places[url.start], places[url.end - 1]);
+        let to = if cells.is_wide(last) { Position { col: last.col + 1, ..last } } else { last };
+        Some(Link { address: word[url].iter().collect(), from, to })
+    }
+}
+
+/// Longer links are cut off, so that a file on one line can't hold Rain up.
+const LONGEST_LINK: usize = 4096;
+
+/// Goes from cell to cell, along with the lines that didn't fit in a row.
+struct Cells<'a> {
+    terminal: &'a Terminal<'static>,
+    cols: u16,
+}
+
+impl Cells<'_> {
+    fn cell(&self, at: Position) -> Option<GridRef<'_>> {
+        self.terminal.grid_ref(Point::Screen(Coordinate { x: at.col, y: at.row as u32 })).ok()
+    }
+
+    /// The character in a cell. Some cells only belong to a wide character
+    /// beside them, and empty ones are `None`.
+    fn text(&self, at: Position) -> Option<Option<char>> {
+        let cell = self.cell(at)?.cell().ok()?;
+        match cell.wide().ok()? {
+            CellWide::SpacerTail | CellWide::SpacerHead => Some(None),
+            _ => cell.codepoint().ok().filter(|ch| *ch != '\0').map(Some),
+        }
+    }
+
+    fn is_wide(&self, at: Position) -> bool {
+        self.cell(at).and_then(|cell| cell.cell().ok()?.wide().ok()) == Some(CellWide::Wide)
+    }
+
+    fn hyperlink(&self, at: Position) -> Option<String> {
+        let cell = self.cell(at)?;
+        if !cell.cell().ok()?.has_hyperlink().ok()? {
+            return None;
+        }
+        let mut buffer = vec![0u8; LONGEST_LINK];
+        let len = cell.hyperlink_uri(&mut buffer).ok().filter(|len| *len > 0)?;
+        buffer.truncate(len);
+        String::from_utf8(buffer).ok()
+    }
+
+    fn before(&self, at: Position) -> Option<Position> {
+        if at.col > 0 {
+            return Some(Position { col: at.col - 1, ..at });
+        }
+        let continues = self.cell(at)?.row().ok()?.is_wrap_continuation().ok()?;
+        continues.then_some(Position { row: at.row.checked_sub(1)?, col: self.cols - 1 })
+    }
+
+    fn after(&self, at: Position) -> Option<Position> {
+        if at.col + 1 < self.cols {
+            return Some(Position { col: at.col + 1, ..at });
+        }
+        let continues = self.cell(at)?.row().ok()?.is_wrapped().ok()?;
+        continues.then_some(Position { row: at.row + 1, col: 0 })
+    }
+
+    /// The neighbours of a cell on both sides, nearest first, for as long as
+    /// `keep` has something for them.
+    #[allow(clippy::type_complexity)]
+    fn around<T>(
+        &self,
+        at: Position,
+        keep: impl Fn(Position) -> Option<T>,
+    ) -> (Vec<(Position, T)>, Vec<(Position, T)>) {
+        let walk = |step: &dyn Fn(Position) -> Option<Position>| {
+            let mut found = Vec::new();
+            let mut next = step(at);
+            while let Some((place, kept)) = next.and_then(|at| Some((at, keep(at)?)))
+                && found.len() < LONGEST_LINK
+            {
+                found.push((place, kept));
+                next = step(place);
+            }
+            found
+        };
+        (walk(&|at| self.before(at)), walk(&|at| self.after(at)))
     }
 }
 
@@ -943,33 +1039,38 @@ fn format_text(terminal: &Terminal<'static>, selection: Option<Selection<'_>>) -
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Finds the URL covering the character at `offset`.
-fn url_at(line: &str, offset: usize) -> Option<String> {
-    let chars: Vec<char> = line.chars().collect();
-    let is_url = |c: char| !c.is_whitespace() && !c.is_control() && !"<>\"'`|{}\\^".contains(c);
-    if !chars.get(offset).is_some_and(|c| is_url(*c)) {
-        return None;
-    }
-    let start = chars[..offset].iter().rposition(|c| !is_url(*c)).map_or(0, |at| at + 1);
-    let end = chars[offset..].iter().position(|c| !is_url(*c)).map_or(chars.len(), |n| offset + n);
-    let word: String = chars[start..end].iter().collect();
-    let scheme = ["https://", "http://", "file://"].iter().filter_map(|s| word.find(s)).min()?;
-    let mut url = &word[scheme..];
+/// Whether a character can be part of a URL. Programs draw boxes around text
+/// with the last few.
+fn is_in_url(ch: char) -> bool {
+    !ch.is_whitespace()
+        && !ch.is_control()
+        && !"<>\"'`|{}\\^".contains(ch)
+        && !('\u{2500}'..='\u{259f}').contains(&ch)
+}
+
+/// Finds the URL in a word.
+fn url_in(word: &[char]) -> Option<Range<usize>> {
+    let starts_with = |at: usize, text: &str| text.chars().eq(word[at..].iter().copied().take(text.len()));
+    let (start, scheme) = (0..word.len()).find_map(|at| {
+        let scheme = ["https://", "http://", "file://"].into_iter().find(|scheme| starts_with(at, scheme))?;
+        Some((at, scheme.len()))
+    })?;
+    let mut end = word.len();
     // Trailing punctuation usually belongs to the sentence around the URL.
-    while let Some(last) = url.chars().last() {
-        let unbalanced = |open, close| url.matches(close).count() > url.matches(open).count();
-        let strip = match last {
+    while end > start {
+        let count = |ch: char| word[start..end].iter().filter(|other| **other == ch).count();
+        let strip = match word[end - 1] {
             '.' | ',' | ';' | ':' | '!' | '?' => true,
-            ')' => unbalanced('(', ')'),
-            ']' => unbalanced('[', ']'),
+            ')' => count(')') > count('('),
+            ']' => count(']') > count('['),
             _ => false,
         };
         if !strip {
             break;
         }
-        url = &url[..url.len() - last.len_utf8()];
+        end -= 1;
     }
-    Some(url.to_owned())
+    (end > start + scheme).then_some(start..end)
 }
 
 fn read_pixels(image: &libghostty_vt::kitty::graphics::Image<'_>) -> Option<Pixels> {
@@ -1414,12 +1515,70 @@ pub(crate) mod tests {
         assert!(blinks(b"\x1b[0 q"));
     }
 
+    /// The link at a cell, with where it starts and ends.
+    fn link(screen: &mut Screen, row: usize, col: u16) -> Option<(String, [usize; 4])> {
+        let Link { address, from, to } = screen.link_at(Position { row, col })?;
+        Some((address, [from.row, from.col.into(), to.row, to.col.into()]))
+    }
+
     #[test]
     fn finds_links() {
-        let mut screen = screen("a (http://x.io/b). c\r\n\x1b]8;;https://y.io\x07here\x1b]8;;\x07");
-        assert_eq!(screen.link_at(Position { row: 0, col: 9 }).as_deref(), Some("http://x.io/b"));
-        assert_eq!(screen.link_at(Position { row: 0, col: 19 }), None);
-        assert_eq!(screen.link_at(Position { row: 1, col: 1 }).as_deref(), Some("https://y.io"));
+        let mut screen = screen("a (http://x.io/b). c\r\n\x1b]8;;https://y.io\x07here\x1b]8;;\x07 no");
+        let first = Some(("http://x.io/b".to_owned(), [0, 3, 0, 15]));
+        assert_eq!(link(&mut screen, 0, 9), first);
+        assert_eq!(link(&mut screen, 0, 3), first);
+        assert_eq!(link(&mut screen, 0, 15), first);
+        for col in [0, 2, 16, 17, 19] {
+            assert_eq!(link(&mut screen, 0, col), None, "column {col}");
+        }
+        assert_eq!(link(&mut screen, 1, 1), Some(("https://y.io".to_owned(), [1, 0, 1, 3])));
+        assert_eq!(link(&mut screen, 1, 5), None);
+    }
+
+    #[test]
+    fn links_go_on_in_the_next_row() {
+        let cols = usize::from(SIZE.cols);
+        let address = format!("https://x.io/{}", "a".repeat(cols));
+        let mut screen = screen(&format!("see {address} it\r\nhttps://y.io"));
+        let found = Some((address, [0, 4, 1, 16]));
+        assert_eq!(link(&mut screen, 0, 4), found);
+        assert_eq!(link(&mut screen, 1, 16), found);
+        assert_eq!(link(&mut screen, 1, 18), None);
+        assert_eq!(link(&mut screen, 2, 0).unwrap().1, [2, 0, 2, 11]);
+    }
+
+    #[test]
+    fn links_can_have_wide_characters() {
+        let mut screen = screen("世 https://x.io/世界 │https://y.io│\r\n123456https://x.io/世");
+        let first = Some(("https://x.io/世界".to_owned(), [0, 3, 0, 19]));
+        for col in [3, 16, 17, 18, 19] {
+            assert_eq!(link(&mut screen, 0, col), first, "column {col}");
+        }
+        assert_eq!(link(&mut screen, 0, 1), None);
+        assert_eq!(link(&mut screen, 1, 5), Some(("https://y.io".to_owned(), [1, 2, 1, 13])));
+        // The last one doesn't fit at the end of the row.
+        let last = Some(("https://x.io/世".to_owned(), [2, 6, 3, 1]));
+        assert_eq!(link(&mut screen, 2, 8), last);
+        assert_eq!(link(&mut screen, 3, 1), last);
+    }
+
+    #[test]
+    fn finds_urls_in_words() {
+        let url = |word: &str| {
+            let word: Vec<char> = word.chars().collect();
+            url_in(&word).map(|range| word[range].iter().collect::<String>())
+        };
+        for (word, expected) in [
+            ("[a](https://x.io/b)", Some("https://x.io/b")),
+            ("https://x.io/a_(b)", Some("https://x.io/a_(b)")),
+            ("url=http://x.io/?a=1&b=2,", Some("http://x.io/?a=1&b=2")),
+            ("https://a.io/https://b.io", Some("https://a.io/https://b.io")),
+            ("https://", None),
+            ("https://...", None),
+            ("x.io", None),
+        ] {
+            assert_eq!(url(word).as_deref(), expected, "{word}");
+        }
     }
 
     #[test]

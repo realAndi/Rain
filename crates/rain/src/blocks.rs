@@ -4,8 +4,9 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     App, Bounds, ContentMask, Corners, Element, ElementId, ElementInputHandler, Entity, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, LayoutId, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
-    Point, SharedString, Style, TextAlign, TextRun, Window, fill, point, px, relative, size,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Pixels, Point, SharedString, Style, TextAlign, TextRun, UnderlineStyle,
+    Window, fill, point, px, relative, size,
 };
 use rain_term::{
     CursorStyle,
@@ -19,7 +20,7 @@ use crate::{
     input, paint,
     pane::{Pane, Selection},
     scrollbar::Scrollbar,
-    settings::{Metrics, Settings, faint_color, hover_color, hsla, selected_color},
+    settings::{Metrics, Settings, faint_color, hover_color, hsla, rgb_hsla, selected_color},
     watermark,
 };
 
@@ -118,6 +119,30 @@ impl BlocksLayout {
             return Position { row: placed.rows.saturating_sub(1), col: self.cols.saturating_sub(1) };
         }
         Position { row, col: col.min(self.cols.saturating_sub(1)) }
+    }
+
+    /// The cell of the output that is drawn at a point.
+    pub fn cell_at(&self, at: Point<Pixels>) -> Option<(BlockId, Position)> {
+        let covered = self.sticky_bar().is_some_and(|bar| bar.contains(&at))
+            || self.scrollbar.is_some_and(|bar| bar.contains(at));
+        let placed = self.block_at(at).filter(|_| !covered)?;
+        let inside = at - placed.grid;
+        if inside.x < px(0.0) || inside.y < px(0.0) {
+            return None;
+        }
+        let position = Position { row: (inside.y / self.line) as usize, col: (inside.x / self.cell) as u16 };
+        (position.row < placed.rows && position.col < self.cols).then_some((placed.id, position))
+    }
+
+    /// Where a long block's command stays in view while reading its output.
+    fn sticky_bar(&self) -> Option<Bounds<Pixels>> {
+        let block = self.placed.first().filter(|_| !self.fullscreen)?;
+        let header = block.header.as_ref()?;
+        let bounds = self.bounds;
+        let height = self.line + px(12.0);
+        let gone = block.bounds.top() + header.height <= bounds.top();
+        (gone && block.bounds.bottom() >= bounds.top() + height * 2.0)
+            .then(|| Bounds::new(bounds.origin, size(bounds.size.width, height)))
     }
 }
 
@@ -391,7 +416,7 @@ pub struct BlocksElement {
 
 impl Element for BlocksElement {
     type RequestLayoutState = ();
-    type PrepaintState = Metrics;
+    type PrepaintState = (Metrics, Hitbox);
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -422,7 +447,7 @@ impl Element for BlocksElement {
         (): &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) -> Metrics {
+    ) -> (Metrics, Hitbox) {
         let metrics = Metrics::new(window, cx);
         self.pane.update(cx, |pane, cx| {
             pane.layout_blocks(bounds, &metrics, cx);
@@ -433,7 +458,7 @@ impl Element for BlocksElement {
             }
             pane.schedule_animation(cx);
         });
-        metrics
+        (metrics, window.insert_hitbox(bounds, HitboxBehavior::Normal))
     }
 
     fn paint(
@@ -442,10 +467,11 @@ impl Element for BlocksElement {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         (): &mut (),
-        metrics: &mut Metrics,
+        (metrics, hitbox): &mut (Metrics, Hitbox),
         window: &mut Window,
         cx: &mut App,
     ) {
+        follow_links(&self.pane, hitbox, window, cx);
         let focus = self.pane.read(cx).focus.clone();
         if !self.pane.read(cx).shows_editor() {
             window.handle_input(&focus, ElementInputHandler::new(bounds, self.pane.clone()), cx);
@@ -461,6 +487,33 @@ impl Element for BlocksElement {
         let layout = painter.layout;
         self.pane.update(cx, |pane, _| pane.blocks = layout);
     }
+}
+
+/// Keeps track of the link under the pointer, which also changes when the text
+/// moves and the pointer doesn't.
+fn follow_links(pane: &Entity<Pane>, hitbox: &Hitbox, window: &mut Window, cx: &mut App) {
+    let look = |pane: &mut Pane, hitbox: &Hitbox, window: &Window| {
+        let link = hitbox.is_hovered(window).then(|| pane.link_to_open(window.mouse_position(), window));
+        std::mem::replace(&mut pane.hovered_link, link.flatten()) != pane.hovered_link
+    };
+    let is_on_link = pane.update(cx, |pane, _| {
+        look(pane, hitbox, window);
+        pane.hovered_link.is_some()
+    });
+    if is_on_link {
+        window.set_cursor_style(gpui::CursorStyle::PointingHand, hitbox);
+    }
+    let (pane, hitbox) = (pane.clone(), hitbox.clone());
+    // All moves in the window, to notice when the pointer leaves.
+    window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+        if phase.capture() {
+            pane.update(cx, |pane, cx| {
+                if look(pane, &hitbox, window) {
+                    cx.notify();
+                }
+            });
+        }
+    });
 }
 
 struct Painter {
@@ -505,10 +558,10 @@ impl Painter {
             let text = hsla(cx.global::<Settings>().ui.text);
             watermark::paint(self.layout.bounds, tips, text, &self.metrics, window, cx);
         }
-        let placed = std::mem::take(&mut self.layout.placed);
         // A see-through window can't hide text under the bar of a long block,
         // so nothing is drawn there in the first place.
-        let bar = placed.first().filter(|_| !self.layout.fullscreen).and_then(|first| self.sticky_bar(first));
+        let bar = self.layout.sticky_bar();
+        let placed = std::mem::take(&mut self.layout.placed);
         let mut bounds = self.layout.bounds;
         if let Some(bar) = bar {
             bounds.origin.y += bar.size.height;
@@ -644,16 +697,6 @@ impl Painter {
         paint::line(text.to_owned().into(), &[run], text.is_ascii(), at, &self.metrics, window, cx);
     }
 
-    /// Where a long block's command stays in view while reading its output.
-    fn sticky_bar(&self, block: &Placed) -> Option<Bounds<Pixels>> {
-        let header = block.header.as_ref()?;
-        let bounds = self.layout.bounds;
-        let height = self.metrics.line + px(12.0);
-        let gone = block.bounds.top() + header.height <= bounds.top();
-        (gone && block.bounds.bottom() >= bounds.top() + height * 2.0)
-            .then(|| Bounds::new(bounds.origin, size(bounds.size.width, height)))
-    }
-
     fn sticky(
         &self,
         block: &Placed,
@@ -730,8 +773,7 @@ impl Painter {
 
     fn output(&self, block: &Placed, pane: &Entity<Pane>, window: &mut Window, cx: &mut App) {
         let view = &block.view;
-        let row_y = |row: usize| block.grid.y + self.metrics.line * row as f32;
-        let row_at = |row: usize| point(block.grid.x, row_y(row));
+        let row_at = |row: usize| point(block.grid.x, block.grid.y + self.metrics.line * row as f32);
 
         self.images(block, true, pane, window, cx);
         for (index, row) in view.rows.iter().enumerate() {
@@ -748,12 +790,8 @@ impl Painter {
         };
         if let Some((from, to)) = selected {
             let color = hsla(cx.global::<Settings>().theme.selection);
-            for row in from.row.max(view.first)..(to.row + 1).min(view.first + view.rows.len()) {
-                let left = if row == from.row { from.col } else { 0 };
-                let right = if row == to.row { to.col + 1 } else { self.layout.cols };
-                let at = point(block.grid.x + self.metrics.cell * f32::from(left), row_y(row));
-                let area = size(self.metrics.cell * f32::from(right.saturating_sub(left)), self.metrics.line);
-                window.paint_quad(fill(Bounds::new(at, area), color));
+            for (_, bounds) in self.rows_between(block, from, to) {
+                window.paint_quad(fill(bounds, color));
             }
         }
         self.matches(block, pane, window, cx);
@@ -762,6 +800,7 @@ impl Painter {
                 paint::text(row, row_at(view.first + index), &self.metrics, window, cx);
             }
         });
+        self.link(block, pane, window, cx);
         self.images(block, false, pane, window, cx);
         if let Some(ghost) = pane.read(cx).line_ghost().map(str::to_owned) {
             self.ghost(block, &ghost, window, cx);
@@ -801,6 +840,44 @@ impl Painter {
         }
     }
 
+    /// The part of each row in view that is between two cells, both included,
+    /// with its place in the view.
+    fn rows_between(&self, block: &Placed, from: Position, to: Position) -> Vec<(usize, Bounds<Pixels>)> {
+        let (first, last) = (block.view.first, block.view.first + block.view.rows.len());
+        let rows = from.row.max(first)..(to.row + 1).min(last);
+        rows.map(|row| {
+            let left = if row == from.row { from.col } else { 0 };
+            let right = if row == to.row { to.col + 1 } else { self.layout.cols };
+            let at = point(self.metrics.cell * f32::from(left), self.metrics.line * row as f32);
+            let area = size(self.metrics.cell * f32::from(right.saturating_sub(left)), self.metrics.line);
+            (row - first, Bounds::new(block.grid + at, area))
+        })
+        .collect()
+    }
+
+    /// Underlines the link that a click would open, in the colour of its text.
+    fn link(&self, block: &Placed, pane: &Entity<Pane>, window: &mut Window, cx: &App) {
+        let Some((id, link)) = &pane.read(cx).hovered_link else { return };
+        if *id != block.id {
+            return;
+        }
+        let text = cx.text_system();
+        let font = text.resolve_font(&self.metrics.font);
+        let size = self.metrics.font_size;
+        // As GPUI measures text, for a line where it would put one.
+        let (ascent, descent) = (text.ascent(font, size), text.descent(font, size).abs());
+        let down = gpui::underline_y_offset(self.metrics.line, ascent, descent);
+        for (row, bounds) in self.rows_between(block, link.from, link.to) {
+            let col = if block.view.first + row == link.from.row { link.from.col } else { 0 };
+            let runs = &block.view.rows[row].text;
+            let run = runs.iter().find(|run| (run.col..run.col + run.cells).contains(&col));
+            let color =
+                run.map_or_else(|| hsla(cx.global::<Settings>().ui.text), |run| rgb_hsla(run.style.color));
+            let style = UnderlineStyle { thickness: px(1.0), color: Some(color), wavy: false };
+            window.paint_underline(bounds.origin + point(px(0.0), down), bounds.size.width, &style);
+        }
+    }
+
     /// Marks what the find bar found.
     fn matches(&self, block: &Placed, pane: &Entity<Pane>, window: &mut Window, cx: &mut App) {
         let Some(find) = &pane.read(cx).find else { return };
@@ -808,15 +885,7 @@ impl Painter {
         let (found, current) = (hsla(settings.theme.ansi[3]), hsla(settings.ui.accent));
         let (first, last) = (block.view.first, block.view.first + block.view.rows.len());
         for ((from, to), is_current) in find.in_rows(block.id, first, last) {
-            for row in from.row.max(first)..(to.row + 1).min(last) {
-                let left = if row == from.row { from.col } else { 0 };
-                let right = if row == to.row { to.col + 1 } else { self.layout.cols };
-                let at = point(
-                    block.grid.x + self.metrics.cell * f32::from(left),
-                    block.grid.y + self.metrics.line * row as f32,
-                );
-                let width = self.metrics.cell * f32::from(right.saturating_sub(left));
-                let bounds = Bounds::new(at, size(width, self.metrics.line));
+            for (_, bounds) in self.rows_between(block, from, to) {
                 let color = if is_current { current.opacity(0.55) } else { found.opacity(0.26) };
                 window.paint_quad(fill(bounds, color).corner_radii(px(3.0)));
                 if is_current {

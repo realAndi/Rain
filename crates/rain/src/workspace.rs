@@ -352,8 +352,14 @@ impl Workspace {
         let events = cx.subscribe_in(&pane, window, |workspace, pane, event, window, cx| match event {
             PaneEvent::Exited => workspace.close_pane(&pane.clone(), window, cx),
             PaneEvent::TitleChanged => cx.notify(),
-            // Palettes and dividers lie over panes.
-            PaneEvent::Clicked if workspace.overlay.is_none() && workspace.dragged.is_none() => {
+            // Palettes, dividers and the menu of another pane lie over panes.
+            PaneEvent::Clicked
+                if workspace.overlay.is_none()
+                    && workspace.dragged.is_none()
+                    && !workspace
+                        .pane()
+                        .is_some_and(|active| active.read(cx).menu_covers(window.mouse_position(), cx)) =>
+            {
                 workspace.focused(pane, cx);
             }
             PaneEvent::Clicked => {}
@@ -1208,7 +1214,7 @@ fn bell(cx: &App) -> gpui::Div {
 }
 
 /// Writes a key binding the way macOS menus do.
-fn shortcut(binding: &gpui::KeyBinding) -> String {
+pub fn shortcut(binding: &gpui::KeyBinding) -> String {
     binding
         .keystrokes()
         .iter()

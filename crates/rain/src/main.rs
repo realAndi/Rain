@@ -7,6 +7,7 @@ mod bench;
 mod blocks;
 mod blur;
 mod closing;
+mod context_menu;
 #[cfg(feature = "driver")]
 mod driver;
 mod editor;
@@ -16,6 +17,7 @@ mod fonts;
 mod glass;
 mod input;
 mod memory;
+mod outside;
 mod paint;
 mod palette;
 mod pane;
@@ -85,7 +87,7 @@ pub fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
 /// Sets up every shortcut, with those from the settings file on top.
 pub fn bind_keys(cx: &mut App) {
     let editor = Some("Editor");
-    let palette = Some("Palette");
+    let palette = Some("Palette || ContextMenu");
     let find = Some("Find");
     let field = Some("Field");
     let mut keys = vec![

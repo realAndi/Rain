@@ -62,7 +62,8 @@ Settings, under Privacy & Security. Programs you run in Rain get it too.
 | `⌘←` `⌘→` | Go to the start or end of the line. `⌥←` `⌥→` go by word |
 | `⌘End` `⌘Home` | Go to the latest output, or to the oldest. So do `⌘↓` `⌘↑` in standard mode |
 | `⌘K` | Clear |
-| `⌘`-click | Open a link |
+| Click | Open a web link. `⌘`-click opens any link, also in programs that use the mouse |
+| Right-click | Copy, paste, and open or copy a link |
 
 **Suggestions** come from your history. They favour what you ran in this
 directory, what usually follows the last command, and what worked. Paths that
@@ -76,6 +77,12 @@ asks it what Tab would offer, so every completion you have installed works.
 bottom, or typing, takes you back to the latest output, and Rain stays with it from
 there. Moving up by a line or two, as a touch of the trackpad does, doesn't count.
 The bar on the right can be dragged.
+
+**Links** are underlined while the pointer is on them, if a click would open them.
+Without `⌘` those are web links only, because others can start an app. Dragging over
+a link selects its text.
+
+**Copying** says "Copied" at the bottom of the pane for a moment, however you do it.
 
 **Images** work with the Kitty, iTerm2 and Sixel protocols. Ghostty's engine
 only knows the first, so Rain translates the other two.

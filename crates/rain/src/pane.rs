@@ -12,10 +12,10 @@ use std::{
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    Action, AnyElement, App, Bounds, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
     KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role,
-    ScrollEvent, ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, canvas, div, point,
-    prelude::*, px, uniform_list,
+    ScrollEvent, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window, canvas,
+    div, point, prelude::*, px, uniform_list,
 };
 use rain_suggest::{
     complete::{Candidate, Completions, Kind, Names, Query},
@@ -25,7 +25,7 @@ use rain_suggest::{
 use rain_term::{
     keys::{KeyInput, MouseAction, MouseButton as Button, MouseInput},
     output::Output,
-    screen::{PlacedImage, Position, Request, SelectBy, Size},
+    screen::{Link, PlacedImage, Position, Request, SelectBy, Size},
     session::{BlockId, LineEdit, Options, Ran, Session, Update},
     shell,
 };
@@ -36,13 +36,15 @@ use crate::{
     actions::*,
     activity::Activity,
     blocks::{self, BlockAction, BlocksElement, BlocksLayout, Wrapped},
+    context_menu::{Choice, ContextMenu, Entry, MenuEvent},
     editor::{Editor, Flow, Motion, next_word},
     find::Find,
     glass::{self, Glass},
     input::{InputElement, InputLayout},
-    secure,
+    outside, secure,
     settings::{Settings, dim_color, faint_color, hover_color, hsla, selected_color},
     text_input, watermark,
+    workspace::shortcut,
 };
 
 /// How long the menu waits for zsh before showing what Rain knows itself.
@@ -60,6 +62,8 @@ const MENU_ROWS: usize = 9;
 const MENU_MARGIN: f32 = 18.0;
 const INPUT_MARGIN: f32 = 8.0;
 const INPUT_RADIUS: f32 = 13.0;
+/// How long a pane says that something was copied.
+const COPIED: Duration = Duration::from_millis(1200);
 
 /// Stands for something running that Rain doesn't know the name of.
 pub const UNNAMED: &str = "A program";
@@ -145,6 +149,12 @@ pub struct Pane {
     pub selection: Option<Selection>,
     pub selected_block: Option<BlockId>,
     pub hovered_block: Option<BlockId>,
+    /// The link under the pointer that a click would open.
+    pub hovered_link: Option<(BlockId, Link)>,
+    /// The one the mouse went down on.
+    pressed_link: Option<(BlockId, Link)>,
+    /// The link that was found at a cell, for that version of its screen.
+    looked_up: Option<((BlockId, Position, u64), Option<Link>)>,
     /// Distance from the newest output, in pixels.
     pub scroll: Pixels,
     pub last_total: Pixels,
@@ -191,6 +201,10 @@ pub struct Pane {
     pub find: Option<Find>,
     pub find_glass: Option<Glass>,
     menu_glass: Option<Glass>,
+    /// What a right-click opened.
+    context_menu: Option<(Entity<ContextMenu>, Subscription)>,
+    /// Set while the pane says that something was copied.
+    copied: Option<Task<()>>,
     input_glass: Option<Glass>,
     mouse_down_in_program: bool,
     scroll_remainder: f32,
@@ -336,6 +350,9 @@ impl Pane {
             selection: None,
             selected_block: None,
             hovered_block: None,
+            hovered_link: None,
+            pressed_link: None,
+            looked_up: None,
             scroll: px(0.0),
             last_total: px(0.0),
             strayed: px(0.0),
@@ -364,6 +381,8 @@ impl Pane {
             find: None,
             find_glass: None,
             menu_glass: None,
+            context_menu: None,
+            copied: None,
             input_glass: None,
             mouse_down_in_program: false,
             scroll_remainder: 0.0,
@@ -628,7 +647,7 @@ impl Pane {
                 self.program_title = Some(title);
                 cx.emit(PaneEvent::TitleChanged);
             }
-            Request::CopyToClipboard(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Request::CopyToClipboard(text) => outside::copy(text, cx),
             Request::Notify { title, body } => {
                 if is_bundled() {
                     let title = if title.is_empty() { self.title() } else { title };
@@ -1302,8 +1321,24 @@ impl Pane {
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.text_to_copy() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.copy_text(text, cx);
         }
+    }
+
+    /// Puts text on the clipboard, and says so for a moment.
+    fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        outside::copy(text, cx);
+        self.copied = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED).await;
+            let _ = this.update(cx, |pane, cx| {
+                pane.copied = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// The text selected with the mouse in a block.
@@ -1349,15 +1384,20 @@ impl Pane {
         self.editor.selected_text().map(str::to_owned)
     }
 
+    /// Whether there is something for ⌘C.
+    fn can_copy(&self) -> bool {
+        self.selection.is_some() || self.selected_block.is_some() || self.editor.selected_text().is_some()
+    }
+
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.editor.selected_text().map(str::to_owned) {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            outside::copy(text, cx);
             self.remove(Motion::Right, cx);
         }
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };
+        let Some(text) = outside::copied(cx) else { return };
         if self.session.at_prompt() {
             // Running what was pasted stays a separate decision.
             let text = text.replace("\r\n", "\n");
@@ -1493,12 +1533,135 @@ impl Pane {
         match action {
             BlockAction::CopyOutput => {
                 if let Ok(text) = block.screen.all_text() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.copy_text(text, cx);
                 }
             }
             BlockAction::Rerun => {
                 let command = block.command.clone();
                 self.run(&command, cx);
+            }
+        }
+    }
+
+    // ---- Links and the menu ----
+
+    /// The link in the output at a point in the window.
+    fn link_at(&mut self, at: Point<Pixels>) -> Option<(BlockId, Link)> {
+        let (id, position) = self.blocks.cell_at(at)?;
+        let screen = &mut self.session.find_mut(id)?.screen;
+        let cell = (id, position, screen.version());
+        if self.looked_up.as_ref().is_none_or(|(looked, _)| *looked != cell) {
+            self.looked_up = Some((cell, screen.link_at(position)));
+        }
+        let (_, link) = self.looked_up.as_ref()?;
+        Some((id, link.clone()?))
+    }
+
+    /// The link that a click would open. Without ⌘ that is only one for the
+    /// browser, because others can start an app, and none in a program that
+    /// uses the mouse itself.
+    pub fn link_to_open(&mut self, at: Point<Pixels>, window: &Window) -> Option<(BlockId, Link)> {
+        let modifiers = window.modifiers();
+        let selecting = self.dragging && self.selection.is_some();
+        let for_program = !modifiers.shift && self.program_uses_mouse();
+        if selecting || self.scroll_grip.is_some() || (for_program && !modifiers.platform) {
+            return None;
+        }
+        self.link_at(at).filter(|(_, link)| modifiers.platform || is_for_browser(&link.address))
+    }
+
+    fn program_uses_mouse(&self) -> bool {
+        self.session.running().is_some_and(|block| block.screen.wants_mouse())
+    }
+
+    /// Whether the menu of a right-click is at this point.
+    pub fn menu_covers(&self, at: Point<Pixels>, cx: &App) -> bool {
+        self.context_menu.as_ref().is_some_and(|(menu, _)| menu.read(cx).bounds.contains(&at))
+    }
+
+    fn right_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Or else GPUI gives the pane the focus, and the menu closes again.
+        window.prevent_default();
+        self.close_menu();
+        let keys = |action: &dyn Action| {
+            window.bindings_for_action_in(action, &self.focus).last().map(shortcut).unwrap_or_default()
+        };
+        let (copy, paste) = (keys(&Copy), keys(&Paste));
+        let (cut, all) = (keys(&Cut), keys(&SelectAll));
+        let item = |label, keys: &str, choice, enabled| Entry::Item {
+            label,
+            keys: keys.to_owned(),
+            choice,
+            enabled,
+        };
+        let mut entries = Vec::new();
+        if self.blocks.bounds.contains(&event.position) {
+            if let Some((_, Link { address, .. })) = self.link_at(event.position) {
+                entries.push(item("Open Link", "", Choice::OpenLink(address.clone()), true));
+                entries.push(item("Copy Link", "", Choice::CopyLink(address), true));
+                entries.push(Entry::Line);
+            }
+            entries.push(item("Copy", &copy, Choice::Copy, self.can_copy()));
+            if let Some(block) = self.blocks.block_at(event.position).filter(|block| block.header.is_some()) {
+                entries.push(item("Copy Command", "", Choice::CopyCommand(block.id), true));
+                entries.push(item("Copy Output", "", Choice::CopyOutput(block.id), block.rows > 0));
+            }
+            entries.push(item("Paste", &paste, Choice::Paste, true));
+            entries.push(Entry::Line);
+            entries.push(item("Select All", &all, Choice::SelectOutput, true));
+        } else {
+            // Here it is about what is typed, as after an ordinary click.
+            self.selection = None;
+            self.selected_block = None;
+            let selected = self.editor.selected_text().is_some();
+            entries.push(item("Cut", &cut, Choice::Cut, selected));
+            entries.push(item("Copy", &copy, Choice::Copy, selected));
+            entries.push(item("Paste", &paste, Choice::Paste, true));
+            entries.push(Entry::Line);
+            entries.push(item("Select All", &all, Choice::SelectTyped, !self.editor.is_empty()));
+        }
+        let menu = cx.new(|cx| ContextMenu::new(event.position, entries, window, cx));
+        window.focus(&menu.focus_handle(cx), cx);
+        let events = cx.subscribe_in(&menu, window, |pane, _, event, window, cx| {
+            pane.close_context_menu(window, cx);
+            if let MenuEvent::Chosen(choice) = event {
+                pane.chosen(choice.clone(), window, cx);
+            }
+        });
+        self.context_menu = Some((menu, events));
+        cx.notify();
+    }
+
+    fn close_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((menu, _)) = self.context_menu.take() else { return };
+        // A click elsewhere may have moved the focus already.
+        if menu.focus_handle(cx).is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn chosen(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
+        match choice {
+            Choice::OpenLink(address) => outside::open(&address, cx),
+            Choice::CopyLink(address) => self.copy_text(address, cx),
+            Choice::Copy => self.copy(&Copy, window, cx),
+            Choice::CopyCommand(id) => {
+                if let Some(command) = self.session.find_mut(id).map(|block| block.command.clone()) {
+                    self.copy_text(command, cx);
+                }
+            }
+            Choice::CopyOutput(id) => self.block_action(id, BlockAction::CopyOutput, cx),
+            Choice::Cut => self.cut(&Cut, window, cx),
+            Choice::Paste => self.paste(&Paste, window, cx),
+            Choice::SelectOutput => {
+                self.selected_block = None;
+                self.selection = Some(Selection::All);
+                cx.notify();
+            }
+            Choice::SelectTyped => {
+                self.editor.select_all();
+                cx.notify();
             }
         }
     }
@@ -1573,7 +1736,7 @@ impl Pane {
         modifiers: gpui::Modifiers,
         window: &Window,
     ) -> bool {
-        let wants = self.session.running().is_some_and(|block| block.screen.wants_mouse());
+        let wants = self.program_uses_mouse();
         let Some(placed) = self.blocks.placed.last().filter(|_| wants && !modifiers.shift) else {
             return false;
         };
@@ -1604,13 +1767,20 @@ impl Pane {
             self.scroll_to(bar.scroll_at(event.position.y, grip), cx);
             return;
         }
-        if self.mouse_to_program(
-            MouseAction::Press,
-            Some(Button::Left),
-            event.position,
-            event.modifiers,
-            window,
-        ) {
+        // Looked up again, because the modifiers may be new.
+        let link = self.link_to_open(event.position, window);
+        // A click that only brings the window to the front isn't for a link.
+        self.pressed_link = link.filter(|_| event.click_count == 1 && !event.first_mouse);
+        let takes_command = event.modifiers.platform && self.pressed_link.is_some();
+        if !takes_command
+            && self.mouse_to_program(
+                MouseAction::Press,
+                Some(Button::Left),
+                event.position,
+                event.modifiers,
+                window,
+            )
+        {
             self.mouse_down_in_program = true;
             return;
         }
@@ -1638,9 +1808,6 @@ impl Pane {
         self.selected_block = None;
         let block = self.session.find_mut(id);
         if event.modifiers.platform {
-            if let Some(link) = block.and_then(|block| block.screen.link_at(position)) {
-                cx.open_url(&link);
-            }
             return;
         }
         self.selecting = match event.click_count {
@@ -1709,14 +1876,21 @@ impl Pane {
             && cx.global::<Settings>().config.terminal.copy_on_select
             && let Some(text) = self.text_to_copy()
         {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.copy_text(text, cx);
         }
         self.drag_from = None;
+        // Dragging over a link selects its text instead.
+        if let Some(pressed) = self.pressed_link.take()
+            && self.selection.is_none()
+            && self.link_at(event.position).as_ref() == Some(&pressed)
+        {
+            outside::open(&pressed.1.address, cx);
+        }
     }
 
     fn wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(self.blocks.line.max(px(1.0))).y;
-        let program = self.session.running().is_some_and(|block| block.screen.wants_mouse());
+        let program = self.program_uses_mouse();
         if self.blocks.fullscreen || program {
             self.scroll_remainder += delta / self.blocks.line.max(px(1.0));
             let lines = self.scroll_remainder.trunc();
@@ -1828,7 +2002,32 @@ impl Pane {
             }))
             .child(label)
             .child(div().text_color(hsla(ui.accent)).child("↓"));
-        Some(div().absolute().bottom(px(12.0)).left_0().right_0().flex().justify_center().child(button))
+        Some(button)
+    }
+
+    fn render_copied(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        self.copied.as_ref()?;
+        let settings = cx.global::<Settings>();
+        let ui = settings.ui;
+        let note = div()
+            .id("copied")
+            .role(Role::Status)
+            .aria_label("Copied")
+            .h(px(28.0))
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .rounded_full()
+            .border_1()
+            .border_color(hsla(ui.text).opacity(0.14))
+            .bg(hsla(ui.raised))
+            .shadow_md()
+            .text_size(px(12.0))
+            .text_color(hsla(ui.text))
+            .child(div().font(settings.font()).text_color(hsla(ui.accent)).child("\u{f0c5}"))
+            .child("Copied");
+        Some(note)
     }
 
     fn render_chip(&self, icon: &'static str, text: String, cx: &App) -> gpui::Div {
@@ -1887,6 +2086,7 @@ impl Pane {
         let margin = if bubble { INPUT_MARGIN } else { 0.0 };
         let inner = (px(padding + blocks::RAIL - margin) - indent).max(px(9.0));
         let content = div()
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::right_click))
             .relative()
             .flex()
             .flex_col()
@@ -2160,6 +2360,8 @@ impl Render for Pane {
             })
             .on_drop(cx.listener(Self::dropped))
             .on_key_down(cx.listener(Self::key_down))
+            // ⌘ decides which links a click opens.
+            .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
             .on_action(cx.listener(Self::tab))
             .on_action(cx.listener(Self::tab_back))
             .on_action(cx.listener(Self::open_menu))
@@ -2270,12 +2472,25 @@ impl Render for Pane {
                     .min_h_0()
                     .relative()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::right_click))
                     .on_mouse_move(cx.listener(Self::mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
                     .on_scroll(cx.listener(Self::wheel))
                     .child(BlocksElement { pane: cx.entity() })
-                    .children(self.render_way_back(cx))
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(12.0))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.0))
+                            .children(self.render_copied(cx))
+                            .children(self.render_way_back(cx)),
+                    )
                     .when(tips, |area| area.child(self.render_welcome(cx))),
             )
             .when(editing, |pane| pane.child(self.render_input(window, cx)))
@@ -2284,6 +2499,12 @@ impl Render for Pane {
             .when(self.dimmed, |pane| {
                 let veil = cx.global::<Settings>().theme.background;
                 pane.child(div().absolute().inset_0().bg(hsla(veil).opacity(0.38)))
+            })
+            .when_some(self.context_menu.as_ref(), |pane, (menu, _)| {
+                // A click beside the menu closes it and does nothing else.
+                let shield = div().absolute().inset_0().occlude();
+                let shield = shield.on_mouse_down(MouseButton::Right, cx.listener(Self::right_click));
+                pane.child(shield).child(menu.clone())
             })
     }
 }
@@ -2301,6 +2522,12 @@ pub async fn let_others_run() {
         std::task::Poll::Pending
     })
     .await;
+}
+
+fn is_for_browser(address: &str) -> bool {
+    let starts_with =
+        |scheme: &str| address.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme));
+    starts_with("https://") || starts_with("http://")
 }
 
 /// Notifications crash programs that aren't in an app bundle.

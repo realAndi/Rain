@@ -7,7 +7,8 @@
 //!   wait 200            waits this many milliseconds
 //!   idle                waits until no command is running
 //!   scroll 300          scrolls up by this many points
-//!   move 200 300        moves the pointer (also: down, up, click)
+//!   move 200 300        moves the pointer (also: down, up, click, right). With
+//!                       `cmd` at the end, ⌘ is held
 //!   drop 200 300 /a|/b  drags files over the window and drops them there
 //!   hold 200 300 /a|/b  the same without letting go of them
 //!   quit                asks to quit, as the Dock does
@@ -18,6 +19,8 @@
 //!   time name           prints how long ago the last `time` or start was
 //!   ready               waits until the shell has started
 //!   run command         runs a shell command, with Rain's process id in $RAIN
+//!
+//! Links that are opened and text that is copied are printed instead.
 //!
 //! RAIN_SECURE=1 lets a password prompt switch on secure keyboard entry, as if
 //! the window had the focus. That holds for the whole Mac.
@@ -133,6 +136,13 @@ fn press(window: AnyWindowHandle, keystroke: Keystroke, cx: &mut AsyncApp) -> Re
     })
 }
 
+fn draw(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<()> {
+    window.update(cx, |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    })
+}
+
 async fn step(line: &str, window: WindowHandle<Workspace>, cx: &mut AsyncApp) -> Result<()> {
     let any: AnyWindowHandle = window.into();
     let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
@@ -199,29 +209,27 @@ async fn step(line: &str, window: WindowHandle<Workspace>, cx: &mut AsyncApp) ->
             })?;
             wait(60, cx).await;
         }
-        "move" | "down" | "up" | "click" | "drag" => {
+        "move" | "down" | "up" | "click" | "right" | "drag" => {
             let position = at(&numbers);
+            // A hidden window isn't drawn by itself, and what an event hits
+            // depends on what was drawn.
+            draw(any, cx)?;
             any.update(cx, |_, window, cx| {
-                let button = MouseButton::Left;
+                let button = if command == "right" { MouseButton::Right } else { MouseButton::Left };
                 let pressed_button = (command == "drag").then_some(button);
                 let motion = MouseMoveEvent { position, pressed_button, modifiers };
                 window.dispatch_event(PlatformInput::MouseMove(motion), cx);
-                if matches!(command, "down" | "click") {
+                if matches!(command, "down" | "click" | "right") {
                     let event =
                         MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false };
                     window.dispatch_event(PlatformInput::MouseDown(event), cx);
                 }
-                if matches!(command, "up" | "click") {
+                if matches!(command, "up" | "click" | "right") {
                     let event = MouseUpEvent { button, position, modifiers, click_count: 1 };
                     window.dispatch_event(PlatformInput::MouseUp(event), cx);
                 }
             })?;
-            // A hidden window isn't drawn by itself, and what the next event
-            // hits depends on what was drawn.
-            any.update(cx, |_, window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
-            })?;
+            draw(any, cx)?;
             wait(40, cx).await;
         }
         "drop" | "hold" => {
@@ -241,10 +249,7 @@ async fn step(line: &str, window: WindowHandle<Workspace>, cx: &mut AsyncApp) ->
             }
             for event in events {
                 any.update(cx, |_, window, cx| window.dispatch_event(event, cx))?;
-                any.update(cx, |_, window, cx| {
-                    window.refresh();
-                    window.draw(cx).clear(cx);
-                })?;
+                draw(any, cx)?;
             }
             wait(60, cx).await;
         }
